@@ -1,0 +1,56 @@
+/*
+ * Ctrl Alt Code design tokens.
+ * Copied from development/style-guide/tokens.css, without the Google Fonts
+ * import (MakeCode keeps its own fonts).
+ * Source of truth: https://ctrl-alt-code.uk/ (WordPress theme "custom-color-1/2").
+ * Usage rules: development/style-guide/README.md.
+ */
+
+:root {
+    /* Brand */
+    --cac-orange:      #ec940c;  /* site custom-color-1: header bar, primary buttons */
+    --cac-orange-dk:   #d4850a;  /* hover / pressed */
+    --cac-orange-tint: #f9dfb6;  /* pale orange: secondary buttons on the orange header */
+    --cac-purple:      #7e0950;  /* site custom-color-2: nav bar, headings, teacher accents */
+    --cac-purple-dk:   #6a0743;  /* hover / pressed */
+    --cac-navy:        #011835;  /* text and links on orange */
+    --cac-navy-lt:     #062855;  /* hover for navy links */
+    --cac-logo-red:    #d40000;  /* the "Code" in the logo. Never use it for UI */
+
+    /* Neutrals */
+    --cac-bg:          #f5f5f7;  /* page background (behind cards) */
+    --cac-surface:     #ffffff;  /* cards, panels, modals */
+    --cac-border:      #dddddd;
+    --cac-text:        #111111;
+    --cac-text-muted:  #636363;  /* site contrast-2 */
+
+    /* Status (text on matching -bg) */
+    --cac-success:     #155724;  --cac-success-bg: #d4edda;  --cac-success-solid: #28a745;
+    --cac-warning:     #856404;  --cac-warning-bg: #fff3cd;  --cac-warning-solid: #ffc107;
+    --cac-danger:      #721c24;  --cac-danger-bg:  #f8d7da;  --cac-danger-solid:  #dc3545;
+    --cac-info:        #0c5460;  --cac-info-bg:    #d1ecf1;
+
+    /* Charts: one colour per series, slots in this order (README, "Charts").
+       Every pair checked for colour-blind readers on a white card. */
+    --cac-chart-1:     #a55384;  /* chart purple */
+    --cac-chart-2:     #ec940c;  /* orange (the brand orange) */
+    --cac-chart-3:     #2a78d6;  /* blue */
+    --cac-chart-4:     #1baf7a;  /* aqua */
+    --cac-chart-5:     #008300;  /* green (not the success green) */
+    --cac-chart-other: #a3a3a3;  /* everything past slot 5, as one "Other" */
+
+    /* Type */
+    --cac-font-body:    "Inter", -apple-system, "Segoe UI", Roboto, sans-serif;
+    --cac-font-heading: "Cardo", Georgia, serif;
+    --cac-font-mono:    ui-monospace, Menlo, Consolas, "Courier New", monospace;
+
+    /* Shape */
+    --cac-radius-sm:   6px;   /* inputs, small buttons */
+    --cac-radius:      8px;   /* buttons, cards */
+    --cac-radius-lg:   16px;  /* modals, app container */
+    --cac-radius-pill: 9999px;
+    --cac-shadow:      0 4px 16px rgba(126, 9, 80, 0.08);
+
+    /* Focus ring: white gap, orange ring, soft glow. Visible on orange buttons too. */
+    --cac-focus-ring:  0 0 0 3px var(--cac-surface), 0 0 0 6px var(--cac-orange), 0 8px 28px rgba(236, 148, 12, 0.45);
+}

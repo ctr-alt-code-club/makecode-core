@@ -1,0 +1,35 @@
+/* Ctrl Alt Code additions. Colours come from the club tokens. */
+@import (inline) "ctrl-alt-code/tokens.css";
+
+/* The cloud strip along the bottom of a project tile (CloudTileStrip.tsx). */
+.ui.card > .cac-cloud-strip {
+    display: flex;
+    align-items: center;
+    gap: 0.5em;
+    padding: 0.5em 1em;
+    border-top: 1px solid var(--cac-border);
+    border-radius: 0 0 0.28571429rem 0.28571429rem;
+    font-size: 0.85em;
+    font-weight: 600;
+    line-height: 1.3;
+
+    > span { flex: 1; }
+    > .icon { margin: 0; }
+
+    &.saved { color: var(--cac-success); }
+    &.not-saved { color: var(--cac-purple); background: var(--cac-bg); }
+    &.duplicate { color: var(--cac-danger); background: var(--cac-danger-bg); }
+
+    > button {
+        font: inherit;
+        border: 0;
+        border-radius: var(--cac-radius-sm);
+        padding: 0.3em 0.9em;
+        cursor: pointer;
+        background: var(--cac-orange);
+        color: var(--cac-navy);
+
+        &:hover { background: var(--cac-orange-dk); }
+        &:focus-visible { outline: none; box-shadow: var(--cac-focus-ring); }
+    }
+}
