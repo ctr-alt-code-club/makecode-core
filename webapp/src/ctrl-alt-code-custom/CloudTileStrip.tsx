@@ -1,8 +1,10 @@
 import * as React from "react";
 import { CloudTileStatus } from "./cloudTileStatus";
 
-// One slim line along the bottom of a project tile (styles in theme/ctrl-alt-code.less).
-export function CloudTileStrip(props: { status: CloudTileStatus, onSave: (e: React.MouseEvent) => void }) {
+// The cloud save state: a strip along the bottom of a project tile, or a
+// label next to the editor's Save button (no onSave: that button saves).
+// Styles in theme/ctrl-alt-code.less.
+export function CloudTileStrip(props: { status: CloudTileStatus, onSave?: (e: React.MouseEvent) => void }) {
     const { status, onSave } = props;
     if (status === "duplicate") {
         return <div className="cac-cloud-strip duplicate">{lf("Two projects have this name. Rename one to save it.")}</div>;
@@ -12,6 +14,6 @@ export function CloudTileStrip(props: { status: CloudTileStatus, onSave: (e: Rea
     }
     return <div className="cac-cloud-strip not-saved">
         <span>{lf("Not saved to the cloud")}</span>
-        <button type="button" onClick={onSave} onKeyDown={e => e.stopPropagation()}>{lf("Save")}</button>
+        {onSave && <button type="button" onClick={onSave} onKeyDown={e => e.stopPropagation()}>{lf("Save")}</button>}
     </div>;
 }

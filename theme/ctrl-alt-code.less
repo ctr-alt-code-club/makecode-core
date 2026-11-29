@@ -1,14 +1,14 @@
 /* Ctrl Alt Code additions. Colours come from the club tokens. */
 @import (inline) "ctrl-alt-code/tokens.css";
 
-/* The cloud strip along the bottom of a project tile (CloudTileStrip.tsx). */
-.ui.card > .cac-cloud-strip {
+/* The cloud save state (CloudTileStrip.tsx): along the bottom of a project
+   tile, or as a label next to the editor's Save button. */
+.cac-cloud-strip {
     display: flex;
     align-items: center;
     gap: 0.5em;
     padding: 0.5em 1em;
-    border-top: 1px solid var(--cac-border);
-    border-radius: 0 0 0.28571429rem 0.28571429rem;
+    border-radius: var(--cac-radius);
     font-size: 0.85em;
     font-weight: 600;
     line-height: 1.3;
@@ -33,3 +33,17 @@
         &:focus-visible { outline: none; box-shadow: var(--cac-focus-ring); }
     }
 }
+
+.ui.card > .cac-cloud-strip {
+    border-top: 1px solid var(--cac-border);
+    border-radius: 0 0 0.28571429rem 0.28571429rem;
+}
+
+#saveArea .cac-cloud-strip {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 25em;
+    border: 1px solid var(--cac-border);
+    &.saved { background: var(--cac-surface); }
+}
+#saveArea .portrait.only .cac-cloud-strip { margin-top: 0.625rem; }
