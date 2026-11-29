@@ -5,6 +5,8 @@ import * as cloud from "./cloud";
 import { fireClickOnEnter } from "./util";
 import * as workspace from "./workspace";
 import * as core from "./core";
+import { cloudTileStatus } from "./ctrl-alt-code-custom/cloudTileStatus";
+import { CloudTileStrip } from "./ctrl-alt-code-custom/CloudTileStrip";
 
 const repeat = pxt.Util.repeatMap;
 
@@ -77,29 +79,6 @@ export class CodeCardView extends data.Component<CodeCardProps, CodeCardState> {
     componentWillUnmount() {
         if (this.timeUpdateInterval) {
             clearInterval(this.timeUpdateInterval);
-        }
-    }
-
-    getOutOfDateText = (cloudSyncTime: number, modificationTime: number): string => {
-        if (!cloudSyncTime) return lf("Never synced");
-        if (!modificationTime) return lf("Up to date");
-        
-        // Calculate how out of date the cloud version is
-        const diffSeconds = modificationTime - cloudSyncTime;
-        
-        if (diffSeconds <= 0) {
-            return lf("Up to date");
-        } else if (diffSeconds < 60) {
-            return lf("Out of date by < 1 min");
-        } else if (diffSeconds < 3600) {
-            const minutes = Math.floor(diffSeconds / 60);
-            return lf("Out of date by {0} min", minutes);
-        } else if (diffSeconds < 86400) {
-            const hours = Math.floor(diffSeconds / 3600);
-            return lf("Out of date by {0} hr", hours);
-        } else {
-            const days = Math.floor(diffSeconds / 86400);
-            return lf("Out of date by {0} day", days);
         }
     }
 
@@ -185,17 +164,9 @@ export class CodeCardView extends data.Component<CodeCardProps, CodeCardState> {
         const lastCloudSave = cloudStatus ? Math.min(header.cloudLastSyncTime, header.modificationTime) : card.time;
         const cloudShowTimestamp = cloudStatus && (cloudStatus.value === "synced" || cloudStatus.value === "justSynced" || cloudStatus.value === "localEdits");
         
-        // Check if ctrlAltCode cloud sync is outdated (has local changes not synced)
-        // Use header data if available (dynamically updated), otherwise fall back to card props
-        // Show as outdated if: never synced (no ctrlAltCodeCloudSyncTime) OR synced but modified since
-        const ctrlAltCodeOutdated = header
-            ? (header.modificationTime && (!header.ctrlAltCodeCloudSyncTime || header.ctrlAltCodeCloudSyncTime < header.modificationTime))
-            : (card.time && (!card.ctrlAltCodeCloudSyncTime || card.ctrlAltCodeCloudSyncTime < card.time));
-
-        // Check for duplicate project names
-        const allHeaders = card.projectId ? this.getData<pxt.workspace.Header[]>('header:*') : null;
-        const hasDuplicateName = header && allHeaders ?
-            allHeaders.filter(h => h && h.name === header.name && h.id !== header.id).length > 0 : false;
+        // Ctrl Alt Code: what the cloud strip at the bottom of a project tile says.
+        const allHeaders = header ? this.getData<pxt.workspace.Header[]>('header:*') : null;
+        const cloudTile = header && allHeaders ? cloudTileStatus(header, allHeaders) : undefined;
 
         const ariaLabel = card.ariaLabel || card.title || card.shortName || name;
         const ariaExpanded = !card.directOpen && card.selected !== undefined ? card.selected : undefined;
@@ -204,13 +175,11 @@ export class CodeCardView extends data.Component<CodeCardProps, CodeCardState> {
 
         const renderButton = (content: JSX.Element) => {
             return (<div className={`ui ${style} ${color} ${card.onClick ? "link" : ''} ${className ? className : ''}`}
-                style={ctrlAltCodeOutdated ? { backgroundColor: '#ffe0e0' } : undefined}
                 role={card.role} aria-selected={card.role === "option" ? "true" : undefined} aria-label={ariaLabel} aria-expanded={ariaExpanded} title={card.title}
                 onClick={clickHandler} tabIndex={card.onClick ? card.tabIndex || 0 : null} onKeyDown={keydownHandler}>{content}</div>)
         }
         const renderLink = (content: JSX.Element) => {
             return (<a href={url} className={`ui ${style} ${color} link ${className ? className : ''}`}
-                style={ctrlAltCodeOutdated ? { backgroundColor: '#ffe0e0' } : undefined}
                 aria-label={ariaLabel} aria-expanded={ariaExpanded} title={card.title}>{content}</a>)
         }
 
@@ -261,143 +230,13 @@ export class CodeCardView extends data.Component<CodeCardProps, CodeCardState> {
                 {cloudStatus && !cloudShowTimestamp &&
                     <span key="date" className="date">{cloudStatus.indicator}</span>
                 }
-                {card.ctrlAltCodeCloudSyncTime && <div key="clouddate" className="date" title={lf("Last synced to Ctrl-Alt-Code cloud")}>{pxt.Util.timeSince(card.ctrlAltCodeCloudSyncTime)}<i className="ui icon cloud right floated"></i></div>}
                 {cloudStatus &&
                     // TODO: alternate icons depending on state
                     <i className="ui large right floated icon cloud"></i>
                 }
             </div> : undefined}
-            {card.extracontent || card.learnMoreUrl || card.buyUrl || card.feedbackUrl || ctrlAltCodeOutdated || hasDuplicateName ?
+            {card.extracontent || card.learnMoreUrl || card.buyUrl || card.feedbackUrl ?
                 <div className="ui extra content mobile hide">
-                    {hasDuplicateName && card.projectId && (
-                        <div style={{
-                            display: 'flex',
-                            flexDirection: 'column',
-                            width: 'calc(100% + 2.5em)',
-                            marginLeft: '-1.25em',
-                            marginRight: '-1.25em',
-                            marginTop: '0',
-                            marginBottom: hasDuplicateName && ctrlAltCodeOutdated ? '0.5rem' : '-1.25em',
-                            padding: '0.85rem 1.25em',
-                            background: 'linear-gradient(135deg, rgba(220, 53, 69, 0.12) 0%, rgba(200, 35, 51, 0.12) 100%)',
-                            borderRadius: ctrlAltCodeOutdated ? '0' : '0 0 6px 6px',
-                            border: '1.5px solid rgba(220, 53, 69, 0.35)',
-                            borderTop: 'none',
-                            borderBottom: ctrlAltCodeOutdated ? 'none' : '1.5px solid rgba(220, 53, 69, 0.35)',
-                            boxSizing: 'border-box',
-                            gap: '0.5rem'
-                        }}>
-                            <div style={{
-                                display: 'flex',
-                                flexDirection: 'row',
-                                alignItems: 'flex-start',
-                                gap: '0.6rem',
-                                width: '100%'
-                            }}>
-                                <i className="ui icon exclamation circle" style={{
-                                    margin: 0,
-                                    fontSize: '1.3em',
-                                    color: '#dc3545',
-                                    flexShrink: 0,
-                                    marginTop: '0.1em'
-                                }}></i>
-                                <div style={{
-                                    fontSize: '0.9em',
-                                    fontWeight: '600',
-                                    color: '#dc3545',
-                                    lineHeight: '1.4',
-                                    flex: 1
-                                }}>
-                                    {lf("Duplicate project name detected. Cloud saves must have unique names. Please save the correct version to the cloud and remove the other project.")}
-                                </div>
-                            </div>
-                        </div>
-                    )}
-                    {ctrlAltCodeOutdated && card.projectId && (
-                        <div style={{
-                            display: 'flex',
-                            flexDirection: 'column',
-                            width: 'calc(100% + 2.5em)',
-                            marginLeft: '-1.25em',
-                            marginRight: '-1.25em',
-                            marginTop: '0',
-                            marginBottom: '-1.25em',
-                            padding: '0.85rem 1.25em',
-                            background: 'linear-gradient(135deg, rgba(255, 193, 7, 0.12) 0%, rgba(255, 152, 0, 0.12) 100%)',
-                            borderRadius: '0 0 6px 6px',
-                            border: '1.5px solid rgba(255, 193, 7, 0.35)',
-                            borderTop: 'none',
-                            boxSizing: 'border-box',
-                            gap: '0.7rem'
-                        }}>
-                            <div style={{
-                                display: 'flex',
-                                flexDirection: 'row',
-                                alignItems: 'flex-start',
-                                gap: '0.6rem',
-                                width: '100%'
-                            }}>
-                                <i className="ui icon exclamation triangle" style={{
-                                    margin: 0,
-                                    fontSize: '1.3em',
-                                    color: '#f57c00',
-                                    flexShrink: 0,
-                                    marginTop: '0.1em'
-                                }}></i>
-                                <div style={{
-                                    display: 'flex',
-                                    flexDirection: 'column',
-                                    gap: '0.4rem',
-                                    flex: 1
-                                }}>
-                                    <div style={{
-                                        fontSize: '0.95em',
-                                        fontWeight: '600',
-                                        color: '#f57c00',
-                                        lineHeight: '1.3'
-                                    }}>
-                                        {lf("Local changes not saved")}
-                                    </div>
-                                    {header && header.ctrlAltCodeCloudSyncTime && header.modificationTime && (
-                                        <div style={{
-                                            fontSize: '0.85em',
-                                            fontWeight: '500',
-                                            color: '#666',
-                                            display: 'flex',
-                                            alignItems: 'center',
-                                            gap: '0.4rem',
-                                            lineHeight: '1.3',
-                                            paddingLeft: '0.15rem'
-                                        }}>
-                                            <i className="ui icon clock outline" style={{ margin: 0, fontSize: '1em' }}></i>
-                                            <span>{this.getOutOfDateText(header.ctrlAltCodeCloudSyncTime, header.modificationTime)}</span>
-                                        </div>
-                                    )}
-                                </div>
-                            </div>
-                            <a className="ui button primary fluid"
-                               onClick={handleCloudSave}
-                               style={{
-                                   cursor: 'pointer',
-                                   fontWeight: '600',
-                                   fontSize: '0.95em',
-                                   padding: '0.7em 1.2em',
-                                   boxShadow: '0 2px 4px rgba(0,0,0,0.12)',
-                                   width: '100%',
-                                   display: 'flex',
-                                   alignItems: 'center',
-                                   justifyContent: 'center',
-                                   gap: '0.5rem',
-                                   margin: 0,
-                                   lineHeight: '1.3'
-                               }}
-                               aria-label={lf("Save local changes to the cloud")}
-                               title={lf("Save local changes to the cloud")}>
-                                <i className="ui icon cloud upload" style={{ margin: 0 }}></i>
-                                <span>{lf("Save to Cloud")}</span>
-                            </a>
-                        </div>
-                    )}
                     {card.extracontent}
                     {card.buyUrl ?
                         <a className="learnmore left floated" href={card.buyUrl}
@@ -416,6 +255,7 @@ export class CodeCardView extends data.Component<CodeCardProps, CodeCardState> {
                             {lf("Feedback")}
                         </a> : undefined}
                 </div> : undefined}
+            {cloudTile && <CloudTileStrip status={cloudTile} onSave={handleCloudSave} />}
         </>;
 
         if (!card.onClick && url) {

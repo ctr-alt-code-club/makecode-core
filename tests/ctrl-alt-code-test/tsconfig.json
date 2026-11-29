@@ -12,5 +12,5 @@
         "sourceMap": false,
         "skipLibCheck": true
     },
-    "files": ["childLogin.spec.ts"]
+    "files": ["childLogin.spec.ts", "cloudTileStatus.spec.ts"]
 }
