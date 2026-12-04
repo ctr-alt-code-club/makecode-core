@@ -107,12 +107,14 @@ const pxtweb = () => compileTsProject("docfiles/pxtweb", "built/web");
 const backendutils = gulp.series(
     () => compileTsProject("backendutils"),
     () => {
-        const gitOptions = { cwd: __dirname, encoding: "utf8" };
-        const gitHash = execFileSync("git", ["rev-parse", "HEAD"], gitOptions).trim();
-        const gitStatus = execFileSync("git", ["status", "--porcelain", "--untracked-files=normal"], gitOptions).trim();
-        const version = { hash: gitHash, hasLocalChanges: !!gitStatus };
+        const gitOptions = { cwd: __dirname, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] };
+        // Ctrl Alt Code: the Docker image build has no .git, so record "unknown" there.
+        const git = args => { try { return execFileSync("git", args, gitOptions).trim(); } catch { return undefined; } };
+        const gitHash = git(["rev-parse", "HEAD"]) || "unknown";
+        const gitStatus = git(["status", "--porcelain", "--untracked-files=normal"]);
+        const version = { hash: gitHash, hasLocalChanges: gitStatus !== "" }; // unknown counts as changed
         const header = `// Git commit: ${gitHash}\n`
-            + `// Local untracked files or uncommitted changes at build time: ${version.hasLocalChanges ? "yes" : "no"}\n`;
+            + `// Local untracked files or uncommitted changes at build time: ${gitStatus === undefined ? "unknown" : version.hasLocalChanges ? "yes" : "no"}\n`;
 
         return gulp.src(["built/backendutils.js", "built/backendutils.d.ts"])
             .pipe(replace(/"@PXT_BACKENDUTILS_VERSION@"/g, JSON.stringify(JSON.stringify(version))))
