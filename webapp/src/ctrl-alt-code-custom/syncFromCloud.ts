@@ -3,6 +3,7 @@ import * as workspace from "../workspace";
 import * as core from "../core";
 import * as db from "./db";
 import { base64ToUint8Array } from "./cloudSaveButton";
+import { projectNotesFrom } from "./cloudProjectNotes";
 
 /**
  * Interface for cloud project data
@@ -155,12 +156,18 @@ export async function importCloudProject(cloudData: CloudProjectData): Promise<b
         // Install the project
         const installedHeader = await workspace.installAsync(installHeader, text);
 
+        // Put back the project's whiteboards, if it was saved with any
+        const notes = projectNotesFrom(projectData);
+        if (notes) installedHeader.projectNotes = notes;
+
         // Store the cloud sync timestamp from the cloud data
         // Set modificationTime to match the cloud time so the card doesn't appear as having unsaved changes
         if (cloudData.createdAt) {
             const syncTime = new Date(cloudData.createdAt).getTime() / 1000; // convert to seconds
             installedHeader.ctrlAltCodeCloudSyncTime = syncTime;
             installedHeader.modificationTime = syncTime;
+        }
+        if (notes || cloudData.createdAt) {
             // Pass fromCloudSync=true to prevent saveAsync from updating modificationTime to current time
             await workspace.saveAsync(installedHeader, undefined, true);
         }

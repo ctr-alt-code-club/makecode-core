@@ -12,5 +12,9 @@
         "sourceMap": false,
         "skipLibCheck": true
     },
-    "files": ["childLogin.spec.ts", "cloudTileStatus.spec.ts"]
+    "files": [
+        "../../built/pxtlib.d.ts", "../../localtypings/projectheader.d.ts", "../../localtypings/pxtpackage.d.ts",
+        "../../localtypings/pxtarget.d.ts", "../../localtypings/pxtparts.d.ts",
+        "childLogin.spec.ts", "cloudTileStatus.spec.ts", "cloudProjectNotes.spec.ts"
+    ]
 }
