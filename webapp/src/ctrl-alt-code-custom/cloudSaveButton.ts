@@ -5,6 +5,7 @@
 
 import * as db from "./db";
 import * as core from "../core";
+import { withProjectNotes } from "./cloudProjectNotes";
 
 /**
  * Convert Uint8Array to Base64 string using MakeCode's encoding
@@ -33,6 +34,14 @@ export async function handleCloudSaveWithData(projectName: string, projectData: 
     console.log("🎮 Cloud Save Initiated");
 
     try {
+        // Add the project's whiteboards, so Cloud Sync can put them back
+        const notes = header && (await import("../workspace")).getHeader(header.id)?.projectNotes;
+        if (notes) {
+            const json = await pxt.lzmaDecompressAsync(projectData); // undefined if it fails
+            if (json) projectData = await pxt.lzmaCompressAsync(withProjectNotes(json, notes));
+            else console.warn("Couldn't add the whiteboards; saving the code without them");
+        }
+
         // Convert Uint8Array to Base64 for storage/transmission
         const base64Data = uint8ArrayToBase64(projectData);
         console.log("🔐 Base64 Size:", base64Data.length, "characters");
