@@ -1,21 +1,27 @@
 import * as React from "react";
+import { Store } from "redux";
 
 import { FieldEditorComponent } from '../blocklyFieldView';
+import { AssetEditorContext } from "./AssetEditorContext";
 import { AssetCardView } from "./assetEditor/assetCard";
 import { assetToGalleryItem, getAssets } from "../assets";
 import { ImageEditor } from "./ImageEditor/ImageEditor";
 import { obtainShortcutLock, releaseShortcutLock } from "./ImageEditor/keyboardShortcuts";
-import { GalleryTile, setTelemetryFunction } from './ImageEditor/store/imageReducer';
+import { GalleryTile, ImageEditorStore, setTelemetryFunction } from './ImageEditor/store/imageReducer';
 import { FilterPanel } from './FilterPanel';
 import { fireClickOnEnter } from "../util";
 import { EditorToggle } from "../../../react-common/components/controls/EditorToggle";
 import { MusicFieldEditor } from "./MusicFieldEditor";
 import { classList } from "../../../react-common/components/util";
 import { FocusTrap, FocusTrapRegion } from "../../../react-common/components/controls/FocusTrap";
+import { PianoRollAssetEditor } from "./PianoRollFieldEditor";
+import { SongGallery } from "./SongGallery";
+import { stopPlayback } from "./musicEditor/playback";
 
 export interface ImageFieldEditorProps {
     singleFrame: boolean;
-    isMusicEditor?: boolean;
+    editorType: "image" | "music" | "piano-roll";
+    store?: Store<ImageEditorStore>;
     doneButtonCallback?: () => void;
     hideDoneButton?: boolean;
     includeSpecialTagsInFilter?: boolean;
@@ -31,6 +37,7 @@ export interface ImageFieldEditorState {
     galleryFilter: string;
     editingTile?: boolean;
     hideCloseButton?: boolean;
+    options?: any;
 }
 
 export interface AssetEditorCore {
@@ -46,10 +53,12 @@ export interface AssetEditorCore {
 }
 
 export class ImageFieldEditor<U extends pxt.Asset> extends React.Component<ImageFieldEditorProps, ImageFieldEditorState> implements FieldEditorComponent<U> {
+    static contextType = AssetEditorContext;
+    declare context: React.ContextType<typeof AssetEditorContext>;
+
     protected blocksInfo: pxtc.BlocksInfo;
     protected ref: AssetEditorCore;
     protected closeEditor: () => void;
-    protected options: any;
     protected editID: string;
     protected galleryAssets: pxt.Asset[];
     protected userAssets: pxt.Asset[];
@@ -80,8 +89,8 @@ export class ImageFieldEditor<U extends pxt.Asset> extends React.Component<Image
 
         let showHeader = headerVisible;
         // If there is no asset, show the gallery to prevent changing shape when it's added
-        let showGallery = !this.props.isMusicEditor && (!this.asset || !editingTile);
-        const showMyAssets = !hideMyAssets && !editingTile;
+        let showGallery = true;
+        const showMyAssets = !hideMyAssets && !editingTile && !!pxt.appTarget?.appTheme.assetEditor;
 
         if (this.asset && !this.galleryAssets && showGallery) {
             this.updateGalleryAssets();
@@ -142,7 +151,7 @@ export class ImageFieldEditor<U extends pxt.Asset> extends React.Component<Image
         }
 
         return (
-            <FocusTrap onEscape={this.onDoneClick} className={classList("image-editor-wrapper", this.props.isMusicEditor && "music-asset-editor")}>
+            <FocusTrap onEscape={this.onDoneClick} className={classList("image-editor-wrapper", this.isSongEditor() && "music-asset-editor")}>
                 {showHeader && <div className="gallery-editor-header">
                     <div className="image-editor-header-left" />
                     <div className="image-editor-header-center">
@@ -172,13 +181,20 @@ export class ImageFieldEditor<U extends pxt.Asset> extends React.Component<Image
                             className="image-editor-region"
                             enabled={currentView === "editor"}
                         >
-                            {this.props.isMusicEditor ?
+                            {this.props.editorType === "music" ?
                                 <MusicFieldEditor
                                     ref="image-editor"
                                     onDoneClicked={this.onDoneClick}
                                     hideDoneButton={this.props.hideDoneButton} /> :
+                            (this.props.editorType === "piano-roll" ?
+                                <PianoRollAssetEditor
+                                    ref="image-editor"
+                                    onDoneClicked={this.onDoneClick}
+                                    hideDoneButton={this.props.hideDoneButton}
+                                    fieldEditorParams={this.state.options} /> :
                                 <ImageEditor
                                     ref="image-editor"
+                                    store={this.props.store}
                                     singleFrame={this.props.singleFrame}
                                     onDoneClicked={this.onDoneClick}
                                     onTileEditorOpenClose={this.onTileEditorOpenClose}
@@ -186,14 +202,22 @@ export class ImageFieldEditor<U extends pxt.Asset> extends React.Component<Image
                                     hideDoneButton={this.props.hideDoneButton}
                                     hideAssetName={!pxt.appTarget?.appTheme?.assetEditor}
                                 />
-                            }
+                            )}
                         </FocusTrapRegion>
-                        <ImageEditorGallery
-                            items={filteredAssets}
-                            hidden={currentView === "editor"}
-                            onAssetSelected={this.onAssetSelected}
-                            onEscape={this.onEscapeFromGallery}
-                        />
+                        {(this.asset?.type === pxt.AssetType.Song) ?
+                            <SongGallery
+                                items={filteredAssets}
+                                hidden={currentView === "editor"}
+                                onAssetSelected={this.onAssetSelected}
+                                onEscape={this.onEscapeFromGallery}
+                            /> :
+                            <ImageEditorGallery
+                                items={filteredAssets}
+                                hidden={currentView === "editor"}
+                                onAssetSelected={this.onAssetSelected}
+                                onEscape={this.onEscapeFromGallery}
+                            />
+                        }
                     </div>
                     <div className={`filter-panel-gutter ${!filterPanelVisible ? "hidden" : ""}`}>
                         <div className={`filter-panel-container`}>
@@ -212,13 +236,14 @@ export class ImageFieldEditor<U extends pxt.Asset> extends React.Component<Image
 
     componentWillUnmount() {
         tickImageEditorEvent("image-editor-hidden");
+        if (this.shortcutLock) releaseShortcutLock(this.shortcutLock);
         this.galleryAssets = undefined;
         this.userAssets = undefined;
     }
 
     init(value: U, close: () => void, options?: any) {
         this.closeEditor = close;
-        this.options = options;
+        this.setState({ options });
         this.lightMode = options.lightMode;
 
         switch (value.type) {
@@ -300,7 +325,7 @@ export class ImageFieldEditor<U extends pxt.Asset> extends React.Component<Image
         if (this.ref) {
             this.ref.restorePersistentData(oldValue);
 
-            if (this.options && this.options.disableResize) {
+            if (this.state?.options?.disableResize) {
                 this.ref.disableResize();
             }
         }
@@ -313,7 +338,7 @@ export class ImageFieldEditor<U extends pxt.Asset> extends React.Component<Image
     }
 
     protected updateGalleryAssets() {
-        this.galleryAssets = getAssets(true, this.asset.type);
+        this.galleryAssets = getAssets(true, this.asset.type, undefined, this.context);
     }
 
     protected getAvailableTags(filterAssets: pxt.Asset[], ignoredTags: string[]) {
@@ -387,9 +412,8 @@ export class ImageFieldEditor<U extends pxt.Asset> extends React.Component<Image
 
     protected filterAssetsByTag(assets: pxt.Asset[]) {
         if (this.state.gallerySelectedTags.length > 0 && this.state.filterOpen) {
-            assets = assets.filter((asset) => {
-                return !!asset.meta.tags?.find(t => this.state.gallerySelectedTags.indexOf(t) >= 0);
-            })
+            const matches = pxt.sprite.compileTagFilter(this.state.gallerySelectedTags, true);
+            assets = assets.filter(asset => matches(asset.meta.tags));
         }
         return assets;
     }
@@ -417,39 +441,13 @@ export class ImageFieldEditor<U extends pxt.Asset> extends React.Component<Image
         }
 
         if (useTags) {
+            const symbolTags = this.blocksInfo ? pxt.sprite.getSymbolTagsById(this.blocksInfo.apis) : {};
             assets.forEach(a => {
-                if (!a.meta.tags && this.options) {
-                    a.meta.tags = this.blocksInfo?.apis.byQName[a.id]?.attributes.tags?.split(" ") || [];
-                }})
-
-        // Keep tag filtering unified with pxtlib/spriteutils:filterItems
-            const tags = this.state.galleryFilter.split(" ")
-                .filter(el => !!el)
-                .map(el => el.toLowerCase());
-            const includeTags = tags
-                .filter(tag => tag.indexOf("!") !== 0);
-            const excludeTags = tags
-                .filter(tag => tag.indexOf("!") === 0 && tag.length > 1)
-                .map(tag => tag.substring(1));
-
-            assets = assets.filter(t => checkInclude(t, includeTags) && checkExclude(t, excludeTags))
-        }
-
-        function checkInclude(item: pxt.Asset, includeTags: string[]) {
-            const tags = item.meta.tags ? item.meta.tags : [];
-            return includeTags.every(filterTag => {
-                const optFilterTag = `?${filterTag}`;
-                return tags.some(tag =>
-                    tag === filterTag || tag === optFilterTag
-                )
+                a.meta.tags = pxt.sprite.parseTags([...(a.meta.tags || []), ...(symbolTags[a.id] || [])]);
             });
-        }
 
-        function checkExclude(item: pxt.Asset, excludeTags: string[]) {
-            const tags = item.meta.tags ? item.meta.tags : [];
-            return excludeTags.every(filterTag =>
-                !tags.some(tag => tag === filterTag)
-            );
+            const matches = pxt.sprite.compileTagFilter(this.state.galleryFilter);
+            assets = assets.filter(asset => matches(asset.meta.tags));
         }
 
         if (isGallery) {
@@ -527,6 +525,7 @@ export class ImageFieldEditor<U extends pxt.Asset> extends React.Component<Image
     }
 
     protected showEditor = () => {
+        stopPlayback();
         this.setImageEditorShortcutsEnabled(true);
         tickImageEditorEvent("gallery-editor");
         this.setState({
@@ -536,6 +535,7 @@ export class ImageFieldEditor<U extends pxt.Asset> extends React.Component<Image
     }
 
     protected showGallery = () => {
+        stopPlayback();
         this.setImageEditorShortcutsEnabled(false);
         tickImageEditorEvent("gallery-builtin");
         this.setState({
@@ -545,9 +545,10 @@ export class ImageFieldEditor<U extends pxt.Asset> extends React.Component<Image
     }
 
     protected showMyAssets = () => {
+        stopPlayback();
         this.setImageEditorShortcutsEnabled(false);
         tickImageEditorEvent("gallery-my-assets");
-        this.userAssets = getAssets(undefined, undefined, this.options.temporaryAssets);
+        this.userAssets = getAssets(undefined, undefined, this.state?.options?.temporaryAssets, this.context);
         this.setState({
             currentView: "my-assets",
             tileGalleryVisible: false
@@ -577,7 +578,7 @@ export class ImageFieldEditor<U extends pxt.Asset> extends React.Component<Image
                 this.ref.openGalleryAsset(asset);
             }
             else {
-                const project = pxt.react.getTilemapProject();
+                const project = this.context || pxt.react.getTilemapProject();
                 if (this.asset?.type === pxt.AssetType.Tilemap) {
                     pxt.sprite.updateTilemapReferencesFromResult(project, this.asset);
                 }
@@ -650,6 +651,10 @@ export class ImageFieldEditor<U extends pxt.Asset> extends React.Component<Image
                 this.imageEditorRegion.focus();
             }
         })
+    }
+
+    protected isSongEditor(): boolean {
+        return this.props.editorType === "music" || this.props.editorType === "piano-roll";
     }
 }
 

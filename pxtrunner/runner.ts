@@ -316,7 +316,10 @@ function loadPackageAsync(id: string, code?: string, dependencies?: string[]) {
                     epkg.files[pxt.MAIN_TS] = code;
                     //set the custom doc name from the URL.
                     let cfg = JSON.parse(epkg.files[pxt.CONFIG_NAME]) as pxt.PackageConfig;
-                    cfg.name = window.location.href.split('/').pop().split(/[?#]/)[0];;
+                    cfg.name = window.location.href.split('/').pop().split(/[?#]/)[0].replace(/\.html$/i, "");
+                    if (cfg.files.indexOf(pxt.MAIN_BLOCKS) == -1) {
+                        cfg.files.push(pxt.MAIN_BLOCKS);
+                    }
                     epkg.files[pxt.CONFIG_NAME] = pxt.Package.stringifyConfig(cfg);
 
                     //Propgate the change to main package
@@ -428,6 +431,7 @@ function initDriverAndOptions(
     } = compileInfo || {};
     let board = pxt.appTarget.simulator.boardDefinition;
     let storedState: pxt.Map<string> = getStoredState(simOptions.id)
+    let theme: string | pxt.Map<string> = mainPkg.config?.theme ?? compileInfo?.theme;
     let runOptions: pxsim.SimulatorRunOptions = {
         debug: simOptions.debug,
         mute: simOptions.mute,
@@ -446,7 +450,7 @@ function initDriverAndOptions(
         autofocus: simOptions.autofocus,
         queryParameters: simOptions.additionalQueryParameters,
         mpRole: simOptions.mpRole,
-        theme: mainPkg.config?.theme,
+        theme,
     };
     if (pxt.appTarget.simulator && !simOptions.fullScreen)
         runOptions.aspectRatio = parts.length && pxt.appTarget.simulator.partsAspectRatio

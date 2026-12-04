@@ -17,6 +17,8 @@ import { sendUpdateFeedbackTheme } from "../../react-common/components/controls/
 import KeyboardControlsHelp from "./components/KeyboardControlsHelp";
 import { MenuDropdown, MenuItem } from "../../react-common/components/controls/MenuDropdown";
 import { ThemeManager } from "../../react-common/components/theming/themeManager";
+import { ProjectTools } from "./components/projectTools/index";
+import { PROJECT_TOOLS_LAUNCHER_ID } from "./projectToolsState";
 
 // common menu items -- do not remove
 // lf("About")
@@ -99,11 +101,10 @@ export class DocsMenu extends data.PureComponent<DocsMenuProps, {}> {
     renderCore() {
         const { parent, editor } = this.props;
         const targetTheme = pxt.appTarget.appTheme;
-        const accessibleBlocksEnabled = data.getData<boolean>(auth.ACCESSIBLE_BLOCKS);
 
         const items: MenuItem[] = [];
 
-        if (this.props.inBlocks && accessibleBlocksEnabled) {
+        if (this.props.inBlocks) {
             items.push({
                 role: "menuitem",
                 label: lf("Keyboard Controls"),
@@ -133,7 +134,6 @@ export class DocsMenu extends data.PureComponent<DocsMenuProps, {}> {
         return (
             <MenuDropdown
                 id="docs-menuitem"
-                role="menuitem"
                 title={lf("Help")}
                 className="mobile-hidden help-dropdown-menuitem"
                 icon="icon help circle large"
@@ -145,7 +145,6 @@ export class DocsMenu extends data.PureComponent<DocsMenuProps, {}> {
 
 export interface SettingsMenuProps extends ISettingsProps {
     greenScreen: boolean;
-    accessibleBlocks: boolean;
     showShare?: boolean;
     inBlocks: boolean;
     inTutorial: boolean;
@@ -154,7 +153,6 @@ export interface SettingsMenuProps extends ISettingsProps {
 // This Component overrides shouldComponentUpdate, be sure to update that if the state is updated
 export interface SettingsMenuState {
     greenScreen?: boolean;
-    accessibleBlocks?: boolean;
     showShare?: boolean;
 }
 
@@ -174,8 +172,8 @@ export class SettingsMenu extends data.Component<SettingsMenuProps, SettingsMenu
         this.showLanguagePicker = this.showLanguagePicker.bind(this);
         this.showThemePicker = this.showThemePicker.bind(this);
         this.toggleHighContrast = this.toggleHighContrast.bind(this);
+        this.toggleScreenReaderMode = this.toggleScreenReaderMode.bind(this);
         this.toggleGreenScreen = this.toggleGreenScreen.bind(this);
-        this.toggleAccessibleBlocks = this.toggleAccessibleBlocks.bind(this);
         this.showResetDialog = this.showResetDialog.bind(this);
         this.showShareDialog = this.showShareDialog.bind(this);
         this.showFeedbackDialog = this.showFeedbackDialog.bind(this);
@@ -256,13 +254,14 @@ export class SettingsMenu extends data.Component<SettingsMenuProps, SettingsMenu
         this.props.parent.toggleHighContrast();
     }
 
+    toggleScreenReaderMode() {
+        pxt.tickEvent("menu.togglescreenreadermode", undefined, { interactiveConsent: true });
+        this.props.parent.toggleScreenReaderModeAsync("settings");
+    }
+
     toggleGreenScreen() {
         pxt.tickEvent("menu.togglegreenscreen", undefined, { interactiveConsent: true });
         this.props.parent.toggleGreenScreen();
-    }
-
-    toggleAccessibleBlocks() {
-        this.props.parent.toggleAccessibleBlocks("settings");
     }
 
     showResetDialog() {
@@ -308,9 +307,6 @@ export class SettingsMenu extends data.Component<SettingsMenuProps, SettingsMenu
         if (nextProps.greenScreen !== undefined) {
             newState.greenScreen = nextProps.greenScreen;
         }
-        if (nextProps.accessibleBlocks !== undefined) {
-            newState.accessibleBlocks = nextProps.accessibleBlocks;
-        }
         if (nextProps.showShare !== undefined) {
             newState.showShare = nextProps.showShare;
         }
@@ -319,7 +315,6 @@ export class SettingsMenu extends data.Component<SettingsMenuProps, SettingsMenu
 
     shouldComponentUpdate(nextProps: SettingsMenuProps, nextState: SettingsMenuState, nextContext: any): boolean {
         return this.state.greenScreen != nextState.greenScreen
-            || this.state.accessibleBlocks != nextState.accessibleBlocks
             || this.state.showShare != nextState.showShare
             || nextProps.inBlocks !== this.props.inBlocks
             || nextProps.inTutorial !== this.props.inTutorial;
@@ -329,7 +324,6 @@ export class SettingsMenu extends data.Component<SettingsMenuProps, SettingsMenu
         const hasIdentity = pxt.auth.hasIdentity();
         const highContrast = ThemeManager.isCurrentThemeHighContrast();
         const { greenScreen } = this.state;
-        const accessibleBlocks = this.getData<boolean>(auth.ACCESSIBLE_BLOCKS);
         const targetTheme = pxt.appTarget.appTheme;
         const packages = pxt.appTarget.cloud && !!pxt.appTarget.cloud.packages;
         const reportAbuse = pxt.appTarget.cloud && pxt.appTarget.cloud.sharing && pxt.appTarget.cloud.importing;
@@ -365,6 +359,7 @@ export class SettingsMenu extends data.Component<SettingsMenuProps, SettingsMenu
         const simCollapseText = headless ? lf("Toggle the File Explorer") : lf("Toggle the simulator");
         const extDownloadMenuItems = pxt.commands.getDownloadMenuItems?.() || [];
 
+        const pxtjson = pkg.mainEditorPkg()?.getKsPkg()?.config;
 
         const items: MenuItem[] = [];
         if (showHome) {
@@ -465,7 +460,7 @@ export class SettingsMenu extends data.Component<SettingsMenuProps, SettingsMenu
             });
         }
 
-        if (targetTheme.timeMachine) {
+        if (targetTheme.timeMachine && !(pxtjson?.disableHistory)) {
             items.push({
                 role: "menuitem",
                 leftIcon: "icon history",
@@ -518,21 +513,21 @@ export class SettingsMenu extends data.Component<SettingsMenuProps, SettingsMenu
             onClick: this.showThemePicker
         });
 
-        if (this.props.inBlocks) {
-            items.push({
-                role: "menuitemcheckbox",
-                label: lf("Keyboard Controls"),
-                isChecked: accessibleBlocks,
-                onChange: this.toggleAccessibleBlocks
-            });
-        }
-
         if (showGreenScreen) {
             items.push({
                 role: "menuitemcheckbox",
                 label: lf("Green Screen"),
                 isChecked: greenScreen,
                 onChange: this.toggleGreenScreen
+            });
+        }
+
+        if (this.props.inBlocks) {
+            items.push({
+                role: "menuitemcheckbox",
+                label: lf("Screen Reader Mode"),
+                isChecked: this.getData<boolean>(auth.SCREEN_READER_MODE),
+                onChange: this.toggleScreenReaderMode
             });
         }
 
@@ -545,13 +540,13 @@ export class SettingsMenu extends data.Component<SettingsMenuProps, SettingsMenu
             items.push({ role: "separator" });
             items.push({
                 role: "menuitem",
-                className: "ui item",
+                className: "github-menuitem",
                 title: lf("Unlink {0} from GitHub", githubUser.name),
                 onClick: this.signOutGithub,
                 children: <>
                     <div className="avatar" role="presentation">
-                        <img className="ui circular image" src={githubUser.photo} alt={lf("User picture")} />
-                    </div>,
+                        <img src={githubUser.photo} alt={lf("User picture")} />
+                    </div>
                     {lf("Disconnect GitHub")}
                 </>
             });
@@ -583,6 +578,7 @@ export class SettingsMenu extends data.Component<SettingsMenuProps, SettingsMenu
 
         items.push({
             role: "menuitem",
+            leftIcon: "icon info circle",
             label: lf("About..."),
             title: lf("About..."),
             onClick: this.showAboutDialog
@@ -620,6 +616,7 @@ interface IBaseMenuItemProps extends ISettingsProps {
     title?: string;
     className?: string;
     ariaLabel?: string;
+    role?: string;
 }
 
 class BaseMenuItemProps extends data.Component<IBaseMenuItemProps, {}> {
@@ -629,13 +626,13 @@ class BaseMenuItemProps extends data.Component<IBaseMenuItemProps, {}> {
 
     renderCore() {
         const active = this.props.isActive();
-        return <sui.Item className={`base-menuitem ${this.props.className} ${active ? "selected" : ""}`} role="option" textClass="landscape only"
+        return <sui.Item className={`base-menuitem ${this.props.className} ${active ? "selected" : ""}`} role={this.props.role || "button"} textClass="landscape only"
             text={this.props.text} icon={this.props.icon} active={active} onClick={this.props.onClick} title={this.props.title} ariaLabel={this.props.ariaLabel} />
     }
 }
 
-class JavascriptMenuItem extends data.Component<ISettingsProps, {}> {
-    constructor(props: ISettingsProps) {
+class JavascriptMenuItem extends data.Component<ISettingsProps & { role?: string }, {}> {
+    constructor(props: ISettingsProps & { role?: string }) {
         super(props);
     }
 
@@ -649,12 +646,12 @@ class JavascriptMenuItem extends data.Component<ISettingsProps, {}> {
     }
 
     renderCore() {
-        return <BaseMenuItemProps className="javascript-menuitem" icon="xicon js" text="JavaScript" title={lf("Convert code to JavaScript")} onClick={this.onClick} isActive={this.isActive} parent={this.props.parent} ariaLabel={lf("Convert code to JavaScript")}/>
+        return <BaseMenuItemProps className="javascript-menuitem" icon="xicon js" text="JavaScript" title={lf("Convert code to JavaScript")} onClick={this.onClick} isActive={this.isActive} parent={this.props.parent} ariaLabel={lf("Convert code to JavaScript")} role={this.props.role}/>
     }
 }
 
-class PythonMenuItem extends data.Component<ISettingsProps, {}> {
-    constructor(props: ISettingsProps) {
+class PythonMenuItem extends data.Component<ISettingsProps & { role?: string }, {}> {
+    constructor(props: ISettingsProps & { role?: string }) {
         super(props);
     }
 
@@ -668,7 +665,7 @@ class PythonMenuItem extends data.Component<ISettingsProps, {}> {
     }
 
     renderCore() {
-        return <BaseMenuItemProps className="python-menuitem" icon="xicon python" text="Python" title={lf("Convert code to Python")} onClick={this.onClick} isActive={this.isActive} parent={this.props.parent} ariaLabel={lf("Convert code to Python")} />
+        return <BaseMenuItemProps className="python-menuitem" icon="xicon python" text="Python" title={lf("Convert code to Python")} onClick={this.onClick} isActive={this.isActive} parent={this.props.parent} ariaLabel={lf("Convert code to Python")} role={this.props.role} />
     }
 }
 
@@ -782,14 +779,14 @@ export class EditorSelector extends data.Component<IEditorSelectorProps, {}> {
         }
 
         return (
-            <div id="editortoggle" className={`ui grid padded ${(pyOnly || tsOnly) ? "one-language" : ""}`} role="listbox" aria-orientation="horizontal" aria-label={lf("Editor toggle")}>
+            <div id="editortoggle" className={`ui grid padded ${(pyOnly || tsOnly) ? "one-language" : ""}`} role="group" aria-label={lf("Editor toggle")}>
                 {showSandbox && <SandboxMenuItem parent={parent} />}
                 {showBlocks && <BlocksMenuItem parent={parent} />}
                 {textLanguage}
                 {secondTextLanguage}
-                {showDropdown && <sui.DropdownMenu id="editordropdown" role="option" icon="chevron down" rightIcon title={lf("Select code editor language")} className={`item button attached right ${dropdownActive ? "active" : ""}`}>
-                    <JavascriptMenuItem parent={parent} />
-                    <PythonMenuItem parent={parent} />
+                {showDropdown && <sui.DropdownMenu id="editordropdown" role="button" icon="chevron down" rightIcon title={lf("Select code editor language")} className={`item button attached right ${dropdownActive ? "active" : ""}`}>
+                    <JavascriptMenuItem parent={parent} role="menuitem" />
+                    <PythonMenuItem parent={parent} role="menuitem" />
                 </sui.DropdownMenu>}
                 {showAssets && <AssetMenuItem parent={parent} />}
                 <div className={`ui item toggle ${dropdownActive ? 'dropdown-attached' : ''}`}></div>
@@ -801,12 +798,18 @@ export class EditorSelector extends data.Component<IEditorSelectorProps, {}> {
 export interface SideDocsProps extends ISettingsProps {
     docsUrl: string;
     sideDocsCollapsed: boolean;
+    pinned?: boolean;
+    bubble?: boolean;
+    tutorial?: boolean;
+    header?: pxt.workspace.Header;
+    projectNotes?: pxt.workspace.ProjectNotes;
 }
 
 // This Component overrides shouldComponentUpdate, be sure to update that if the state is updated
 export interface SideDocsState {
     docsUrl?: string;
     sideDocsCollapsed?: boolean;
+    docsRequest?: number;
 }
 
 
@@ -832,6 +835,8 @@ export class SideDocs extends data.Component<SideDocsProps, SideDocsState> {
     constructor(props: SideDocsProps) {
         super(props);
         this.state = {
+            docsUrl: props.docsUrl,
+            sideDocsCollapsed: props.sideDocsCollapsed
         }
 
         this.toggleVisibility = this.toggleVisibility.bind(this);
@@ -870,12 +875,13 @@ export class SideDocs extends data.Component<SideDocsProps, SideDocsState> {
         // to side bar
         const mode = "blocks" // this.props.parent.isBlocksEditor() ? "blocks" : "js";
         const url = `${docsUrl}md:${encodeURIComponent(md)}:${mode}:${pxt.Util.localeInfo()}`;
-        this.props.parent.setState({ sideDocsLoadUrl: url });
+        if (this.props.bubble) this.setUrl(url);
+        else this.props.parent.setState({ sideDocsLoadUrl: url });
     }
 
     toggleBuiltInHelp(help: pxt.editor.BuiltInHelp, focusIfVisible: boolean) {
         const url = `${builtInPrefix}${help}`;
-        const shouldCollapse = this.state.docsUrl === url && !this.state.sideDocsCollapsed && !focusIfVisible;
+        const shouldCollapse = !this.props.bubble && this.state.docsUrl === url && !this.state.sideDocsCollapsed && !focusIfVisible;
 
         pxt.tickEvent(
             `sidedocs.builtin`,
@@ -901,6 +907,7 @@ export class SideDocs extends data.Component<SideDocsProps, SideDocsState> {
     }
 
     private setUrl(url: string) {
+        if (this.props.bubble) this.setState(state => ({ docsRequest: (state.docsRequest || 0) + 1 }));
         this.props.parent.setState({ sideDocsLoadUrl: url, sideDocsCollapsed: false });
     }
 
@@ -925,13 +932,17 @@ export class SideDocs extends data.Component<SideDocsProps, SideDocsState> {
     toggleVisibility() {
         const state = this.props.parent.state;
         this.props.parent.setState({ sideDocsCollapsed: !state.sideDocsCollapsed });
-        document.getElementById("sidedocstoggle").focus();
+        document.getElementById(this.sideDocsToggleId())?.focus();
+    }
+
+    private sideDocsToggleId(): string {
+        return this.props.bubble ? PROJECT_TOOLS_LAUNCHER_ID : "sidedocstoggle";
     }
 
     componentDidUpdate() {
-        this.props.parent.editor.resize();
+        if (!this.props.bubble) this.props.parent.editor.resize();
 
-        let sidedocstoggle = document.getElementById("sidedocstoggle");
+        let sidedocstoggle = document.getElementById(this.sideDocsToggleId());
         if (this.openingSideDoc && sidedocstoggle) {
             sidedocstoggle.focus();
             this.openingSideDoc = false;
@@ -951,7 +962,13 @@ export class SideDocs extends data.Component<SideDocsProps, SideDocsState> {
 
     shouldComponentUpdate(nextProps: SideDocsProps, nextState: SideDocsState, nextContext: any): boolean {
         return this.state.sideDocsCollapsed != nextState.sideDocsCollapsed
-            || this.state.docsUrl != nextState.docsUrl;
+            || this.state.docsUrl != nextState.docsUrl
+            || this.state.docsRequest !== nextState.docsRequest
+            || this.props.pinned !== nextProps.pinned
+            || this.props.bubble !== nextProps.bubble
+            || this.props.tutorial !== nextProps.tutorial
+            || this.props.header?.id !== nextProps.header?.id
+            || this.props.projectNotes !== nextProps.projectNotes;
     }
 
     private handleKeyDown = (ev: React.KeyboardEvent<HTMLElement>) => {
@@ -967,9 +984,9 @@ export class SideDocs extends data.Component<SideDocsProps, SideDocsState> {
         const showLeftChevron = (sideDocsCollapsed || isRTL) && !(sideDocsCollapsed && isRTL); // Collapsed XOR RTL
         const lockedEditor = !!pxt.appTarget.appTheme.lockedEditor;
 
-        if (!docsUrl) return null;
+        if (!docsUrl && !this.props.bubble) return null;
 
-        const url = sideDocsCollapsed ? this.rootDocsUrl() : docsUrl;
+        const url = this.props.bubble ? docsUrl || this.rootDocsUrl() : sideDocsCollapsed ? this.rootDocsUrl() : docsUrl;
         const builtIn = url.startsWith(`${builtInPrefix}`)
             ? builtIns[url.slice(builtInPrefix.length) as pxt.editor.BuiltInHelp]
             : undefined;
@@ -984,6 +1001,19 @@ export class SideDocs extends data.Component<SideDocsProps, SideDocsState> {
             role: "button",
             tabIndex: 0,
         };
+
+        if (this.props.bubble && this.props.header) return <ProjectTools
+            key={this.props.header.id} header={this.props.header} notes={this.props.projectNotes}
+            tutorial={this.props.tutorial}
+            expanded={sideDocsCollapsed === false} docsUrl={docsUrl} docsRequest={this.state.docsRequest}
+            pinned={!!this.props.pinned} onPinnedChange={pinned => this.props.parent.setState({ sideDocsPinned: pinned })}
+            onExpandedChange={expanded => this.props.parent.setState({ sideDocsCollapsed: !expanded })}
+            onOpenReference={() => this.setPath("/reference", this.props.parent.isBlocksEditor())}
+            onSignIn={() => this.props.parent.showLoginDialog(undefined, { signInMessage: lf("Sign in to sync your backpack across devices.") })}
+            docsAction={!lockedEditor && <a className="project-tools-external" title={lf("Open documentation in new tab")}
+                aria-label={lf("Open documentation in new tab")} {...openInNewTabLinkProps}><sui.Icon icon="external" /></a>}>
+            {docsUrl && this.renderContent(url, builtIn, lockedEditor)}
+        </ProjectTools>;
 
         const openInNewTab = !lockedEditor && <div key="newTab" className="ui app hide" id="sidedocsbar">
             <a className="ui icon link" aria-label={lf("Open documentation in new tab")} {...openInNewTabLinkProps}>

@@ -3,10 +3,17 @@
 
 import * as Blockly from "blockly";
 import * as pxtblockly from "../../pxtblocks";
-import { DuplicateOnDragConnectionChecker } from "../../pxtblocks/plugins/duplicateOnDrag";
+import { DuplicateOnDragConnectionChecker, shouldDuplicateOnDrag } from "../../pxtblocks/plugins/duplicateOnDrag";
+import { ListCreateBlock } from "../../pxtblocks/plugins/arrays/createList";
+import { ArgumentReporterBlock } from "../../pxtblocks/plugins/functions/blocks/argumentReporterBlocks";
 
 import "./commentparsing.spec";
 import "./fieldUserEnum.spec";
+import "./localization.spec";
+import "./workspaceResize.spec";
+import "./blockInjection.spec";
+import "./tutorialToolbox.spec";
+import "./gridpicker.spec";
 
 const WEB_PREFIX = "http://localhost:9876";
 
@@ -206,6 +213,47 @@ function getBlocksInfoAsync(): Promise<pxtc.BlocksInfo> {
         }, err => fail('Could not get compile options'))
 }
 
+async function decompilePickerSource(source: string) {
+    await getBlocksInfoAsync();
+    const host = await BlocklyCompilerTestHost.createTestHostAsync();
+    const readFile = host.readFile.bind(host);
+    host.readFile = (pkg, name) => pkg.id === "this" && name === pxt.MAIN_TS ? source : readFile(pkg, name);
+    const options = await new pxt.MainPackage(host).getCompileOptionsAsync();
+    options.ast = true;
+    const compiled = pxtc.compile(options);
+    chai.assert.isTrue(compiled.success, JSON.stringify(compiled.diagnostics));
+    const info = pxtc.getBlocksInfo(pxtc.getApiInfo(compiled.ast, options.jres));
+    const result = pxtc.decompile(compiled.ast, options, pxt.MAIN_TS, true);
+    return { program: compiled.ast, info, result };
+}
+
+async function roundTripPickerSource(source: string): Promise<string> {
+    const { info, result } = await decompilePickerSource(source);
+    chai.assert.isTrue(result.success, JSON.stringify(result.diagnostics));
+    const workspace = new Blockly.Workspace();
+    try {
+        pxtblockly.domToWorkspaceNoEvents(Blockly.utils.xml.textToDom(result.outfiles[pxt.MAIN_BLOCKS]), workspace);
+        return (await pxtblockly.compileAsync(workspace, info)).source;
+    } finally {
+        workspace.dispose();
+    }
+}
+
+function sourceCalls(source: string): string[][] {
+    const file = ts.createSourceFile("calls.ts", source, ts.ScriptTarget.Latest, true);
+    const reference = (expression: ts.Expression): string => {
+        if (ts.isParenthesizedExpression(expression)) return reference(expression.expression);
+        if (ts.isIdentifier(expression)) return expression.text;
+        if (ts.isPropertyAccessExpression(expression)) return reference(expression.expression) + "." + expression.name.text;
+        throw new Error("Expected a selected API value");
+    };
+    return file.statements.filter(ts.isExpressionStatement).map(statement => {
+        const expression = statement.expression;
+        if (!ts.isCallExpression(expression)) throw new Error("Expected an API call");
+        return [reference(expression.expression), ...expression.arguments.map(reference)];
+    });
+}
+
 async function blockTestAsync(name: string) {
     let blocksFile: string;
     let tsFile: string;
@@ -358,6 +406,89 @@ describe("blockly compiler", function () {
         });
     });
 
+    describe("adding list inputs", () => {
+        let workspace: Blockly.Workspace;
+
+        before(async () => {
+            await getBlocksInfoAsync();
+        });
+
+        beforeEach(() => {
+            workspace = new Blockly.Workspace();
+        });
+
+        afterEach(() => {
+            workspace.dispose();
+        });
+
+        const reporterTypes = [
+            "argument_reporter_boolean",
+            "argument_reporter_number",
+            "argument_reporter_string",
+            "argument_reporter_array",
+            "argument_reporter_custom"
+        ];
+
+        for (const type of reporterTypes) {
+            for (const hasShadow of [false, true]) {
+                it(`should preserve ${type} with${hasShadow ? "" : "out"} a shadow`, () => {
+                    const list = Blockly.Xml.domToBlock(Blockly.utils.xml.textToDom(`
+                        <block type="lists_create_with">
+                            <mutation items="1"/>
+                            <value name="ADD0">
+                                ${hasShadow ? '<shadow type="math_number"/>' : ""}
+                                <block type="${type}">
+                                    <mutation typename="Sprite" localizationname="parameter"/>
+                                </block>
+                            </value>
+                        </block>
+                    `), workspace) as ListCreateBlock;
+                    const original = list.getInputTargetBlock("ADD0") as ArgumentReporterBlock;
+                    const name = "my parameter <&> 名前";
+                    original.setFieldValue(name, "VALUE");
+
+                    for (let i = 1; i <= 2; i++) {
+                        list.addItem_();
+                        const copy = list.getInputTargetBlock("ADD" + i) as ArgumentReporterBlock;
+                        chai.expect(copy.type).to.equal(type);
+                        chai.expect(copy.id).to.not.equal(original.id);
+                        chai.expect(copy.getFieldValue("VALUE")).to.equal(name);
+                        chai.expect(copy.outputConnection.getCheck()).to.deep.equal(original.outputConnection.getCheck());
+                        chai.expect(Blockly.Xml.domToText(copy.mutationToDom()))
+                            .to.equal(Blockly.Xml.domToText(original.mutationToDom()));
+                        chai.expect(list.getInput("ADD" + i).connection.getShadowDom()?.getAttribute("type"))
+                            .to.equal(hasShadow ? "math_number" : undefined);
+                    }
+                    chai.expect(list.getInputTargetBlock("ADD0")).to.equal(original);
+                    chai.expect(original.getFieldValue("VALUE")).to.equal(name);
+                });
+            }
+        }
+
+        for (const { type, field, value, defaultValue } of [
+            { type: "math_number", field: "NUM", value: "42", defaultValue: 0 },
+            { type: "text", field: "TEXT", value: "hello", defaultValue: "" }
+        ]) {
+            it(`should keep default values for ${type} shadows`, () => {
+                const list = Blockly.Xml.domToBlock(Blockly.utils.xml.textToDom(`
+                    <block type="lists_create_with">
+                        <mutation items="1"/>
+                        <value name="ADD0">
+                            <shadow type="${type}"><field name="${field}">${value}</field></shadow>
+                        </value>
+                    </block>
+                `), workspace) as ListCreateBlock;
+                list.addItem_();
+                const copy = list.getInputTargetBlock("ADD1");
+                chai.expect(copy.type).to.equal(type);
+                chai.expect(copy.isShadow()).to.equal(true);
+                chai.expect(copy.getFieldValue(field)).to.equal(defaultValue);
+                chai.expect(list.getInputTargetBlock("ADD0").getFieldValue(field))
+                    .to.equal(type === "math_number" ? 42 : value);
+            });
+        }
+    });
+
     describe("compiling logic", () => {
         it("should handle all the logic blocks in the toolbox", (done: () => void) => {
             blockTestAsync("logic_all").then(done, done);
@@ -391,6 +522,264 @@ describe("blockly compiler", function () {
     });
 
     describe("compiling text", () => {
+        it("should preserve field-level fixed instances and reject local-variable arguments", async () => {
+            const source = "pickerTest.chooseAsset(pickerAssets.allowed)";
+            const restored = await roundTripPickerSource(source);
+            chai.assert.deepEqual(sourceCalls(restored), sourceCalls(source), restored);
+            const { result } = await decompilePickerSource(
+                "let local = pickerAssets.allowed;\npickerTest.chooseAsset(local);");
+            const xml = Blockly.utils.xml.textToDom(result.outfiles[pxt.MAIN_BLOCKS]);
+            chai.assert.equal(xml.querySelectorAll('block[type="picker_choose_asset"]').length, 0);
+            chai.assert.isAtLeast(xml.querySelectorAll('block[type="typescript_statement"]').length, 1);
+        });
+
+        it("should keep indirect receivers of a field-level fixed-instance picker as TypeScript", async () => {
+            const direct = "pickerDevices.second.action()";
+            chai.assert.deepEqual(sourceCalls(await roundTripPickerSource(direct)), sourceCalls(direct));
+            const { result } = await decompilePickerSource("let device = pickerDevices.first;\ndevice.action();");
+            const xml = Blockly.utils.xml.textToDom(result.outfiles[pxt.MAIN_BLOCKS]);
+            chai.assert.equal(xml.querySelectorAll('block[type="picker_device_action"]').length, 0);
+            chai.assert.isAtLeast(xml.querySelectorAll('block[type="typescript_statement"]').length, 1);
+        });
+
+        it("should combine field options keyed by the parameter and block definition names", async () => {
+            const info = await getBlocksInfoAsync();
+            const param = pxt.blocks.compileInfo(info.apis.byQName["pickerTest.chooseMixed"]).actualNameToParam["value"];
+            chai.assert.deepEqual(param.fieldOptions, { enumNames: "PickerMonster", width: "300" });
+            const workspace = new Blockly.Workspace();
+            try {
+                chai.assert.equal(workspace.newBlock("picker_choose_mixed").getFieldValue("choice"), "PickerMonster.Zombie");
+            } finally {
+                workspace.dispose();
+            }
+        });
+
+        it("should treat fixedInstances=false as off", async () => {
+            const info = await getBlocksInfoAsync();
+            const param = pxt.blocks.compileInfo(info.apis.byQName["pickerTest.chooseDisabledAsset"]).actualNameToParam["value"];
+            chai.assert.isFalse(pxt.blocks.hasGridPickerFixedInstances(param));
+            chai.assert.isUndefined(pxt.blocks.getGridPickerDropdownValues(info.apis, param));
+        });
+
+        it("should select the option a constant alias default stands for", async () => {
+            await getBlocksInfoAsync();
+            const workspace = new Blockly.Workspace();
+            try {
+                chai.assert.equal(workspace.newBlock("picker_choose_alias").getFieldValue("choice"), "PickerAnimal.Cow");
+            } finally {
+                workspace.dispose();
+            }
+        });
+
+        it("should apply the selected source enum's constant-emission policy", async () => {
+            const source = [
+                "pickerTest.chooseItem(IRON_SHOVEL)",
+                "pickerTest.chooseItem(IRON_PICKAXE)",
+                "pickerTest.chooseItem(PickerAnimal.Chicken)"
+            ].join("\n");
+            const restored = await roundTripPickerSource(source);
+            chai.assert.deepEqual(sourceCalls(restored), sourceCalls(source), restored);
+        });
+
+        it("should generate picker snippets that compile back through their dropdown fields", async () => {
+            const { program, info } = await decompilePickerSource("");
+            const checker = program.getTypeChecker();
+            for (const qName of ["pickerTest.chooseMount", "pickerTest.chooseItem", "pickerTest.chooseAsset"]) {
+                let declaration: ts.FunctionDeclaration;
+                const visit = (node: ts.Node) => {
+                    if (ts.isFunctionDeclaration(node) && node.name) {
+                        const symbol = checker.getSymbolAtLocation(node.name);
+                        if (symbol && checker.getFullyQualifiedName(symbol) === qName) declaration = node;
+                    }
+                    ts.forEachChild(node, visit);
+                };
+                program.getSourceFiles().forEach(file => visit(file));
+                chai.assert.isDefined(declaration);
+                const snippet = pxtc.service.snippetStringify(pxtc.service.getSnippet({
+                    apis: info.apis, blocksInfo: info, checker, takenNames: {}
+                }, info.apis.byQName[qName], declaration));
+                const restored = await roundTripPickerSource(snippet);
+                chai.assert.deepEqual(sourceCalls(restored), sourceCalls(snippet), snippet + "\n=>\n" + restored);
+                const { result } = await decompilePickerSource(snippet);
+                const xml = Blockly.utils.xml.textToDom(result.outfiles[pxt.MAIN_BLOCKS]);
+                chai.assert.equal(xml.querySelectorAll('block[type="typescript_statement"]').length, 0);
+                chai.assert.equal(xml.querySelectorAll('block[type="' + info.apis.byQName[qName].attributes.blockId + '"]').length, 1);
+                const defaultWorkspace = new Blockly.Workspace();
+                try {
+                    const block = defaultWorkspace.newBlock(info.apis.byQName[qName].attributes.blockId);
+                    chai.assert.equal(xml.querySelector('field[name="choice"]').textContent, block.getFieldValue("choice"),
+                        "Block and text insertion must select the same default");
+                } finally {
+                    defaultWorkspace.dispose();
+                }
+            }
+        });
+
+        it("should round trip configured gridpicker enum sources and resolved parameter names", async () => {
+            await getBlocksInfoAsync();
+            const source = [
+                "pickerTest.chooseMount(PickerAnimal.Chicken);",
+                "pickerTest.chooseMount(PickerMonster.Husk);",
+                "pickerTest.chooseMount(pickerTest.mount(PickerAnimal.Cow));",
+                "pickerTest.chooseMount(PICKER_CHICKEN);"
+            ].join("\n");
+            const host = await BlocklyCompilerTestHost.createTestHostAsync();
+            const readFile = host.readFile.bind(host);
+            host.readFile = (pkg, name) => pkg.id === "this" && name === pxt.MAIN_TS ? source : readFile(pkg, name);
+            const options = await new pxt.MainPackage(host).getCompileOptionsAsync();
+            options.ast = true;
+            const compiled = pxtc.compile(options);
+            chai.assert.isTrue(compiled.success, JSON.stringify(compiled.diagnostics));
+            const info = pxtc.getBlocksInfo(pxtc.getApiInfo(compiled.ast, options.jres));
+            const decompiled = pxtc.decompile(compiled.ast, options, pxt.MAIN_TS, true);
+            chai.assert.isTrue(decompiled.success, JSON.stringify(decompiled.diagnostics));
+            const workspace = new Blockly.Workspace();
+            try {
+                pxtblockly.domToWorkspaceNoEvents(Blockly.utils.xml.textToDom(decompiled.outfiles[pxt.MAIN_BLOCKS]), workspace);
+                chai.assert.deepEqual(workspace.getBlocksByType("picker_choose_mount", false).map(block => block.getFieldValue("choice")), [
+                    "PickerAnimal.Chicken", "PickerMonster.Husk", "PickerAnimal.Cow", "PickerAnimal.Chicken"
+                ], decompiled.outfiles[pxt.MAIN_BLOCKS]);
+                const result = await pxtblockly.compileAsync(workspace, info);
+                chai.assert.deepEqual(sourceCalls(result.source), sourceCalls([
+                    "pickerTest.chooseMount(PickerAnimal.Chicken)",
+                    "pickerTest.chooseMount(PickerMonster.Husk)",
+                    "pickerTest.chooseMount(PickerAnimal.Cow)",
+                    "pickerTest.chooseMount(PickerAnimal.Chicken)"
+                ].join("\n")));
+            } finally {
+                workspace.dispose();
+            }
+        });
+
+        it("should constrain initial picker values without discarding restored enum choices", async () => {
+            await getBlocksInfoAsync();
+            const workspace = new Blockly.Workspace();
+            try {
+                const block = workspace.newBlock("picker_choose_mount");
+                chai.assert.equal(block.getFieldValue("choice"), "PickerMonster.Zombie");
+                block.setFieldValue("PickerAnimal.Chicken", "choice");
+                chai.assert.equal(block.getFieldValue("choice"), "PickerAnimal.Chicken");
+            } finally {
+                workspace.dispose();
+            }
+        });
+
+        it("should reject values outside configured gridpicker enum sources", async () => {
+            const host = await BlocklyCompilerTestHost.createTestHostAsync();
+            const readFile = host.readFile.bind(host);
+            host.readFile = (pkg, name) => pkg.id === "this" && name === pxt.MAIN_TS
+                ? "pickerTest.chooseMount(PickerUnsupported.Other);\npickerTest.chooseMount(42);" : readFile(pkg, name);
+            const options = await new pxt.MainPackage(host).getCompileOptionsAsync();
+            options.ast = true;
+            const compiled = pxtc.compile(options);
+            chai.assert.isTrue(compiled.success, JSON.stringify(compiled.diagnostics));
+            const decompiled = pxtc.decompile(compiled.ast, options, pxt.MAIN_TS, true);
+            const xml = Blockly.utils.xml.textToDom(decompiled.outfiles[pxt.MAIN_BLOCKS]);
+            chai.assert.equal(xml.querySelectorAll('block[type="picker_choose_mount"]').length, 0);
+            chai.assert.isAtLeast(xml.querySelectorAll('block[type="typescript_statement"]').length, 1);
+        });
+
+        it("should initialize color picker shadows in the parameter's requested mode", async () => {
+            const info = await getBlocksInfoAsync();
+            const coloredInfo = {
+                ...info,
+                blocks: info.blocks.concat({
+                    attributes: { builtinBlockId: "makecode_color_picker", color: "#6554C0" }
+                } as pxtc.SymbolInfo)
+            };
+            const workspace = new Blockly.Workspace();
+            try {
+                for (const format of ["hex", "rgb", "hsv", "hsl", "cmyk", "invalid"]) {
+                    const value = pxtblockly.createShadowValue(coloredInfo, {
+                        definitionName: "color", actualName: "color", type: "number",
+                        shadowBlockId: "makecode_color_picker", defaultValue: "0x7f3fbf",
+                        fieldOptions: { format }
+                    });
+                    const picker = Blockly.Xml.domToBlock(value.firstElementChild, workspace) as pxtblockly.ColorPickerBlock;
+                    const preview = picker.getField("PREVIEW");
+                    picker.updateColorPreview();
+                    chai.assert.isTrue(picker.isShadow());
+                    chai.assert.isTrue(preview.isVisible());
+                    chai.assert.equal(picker.getColour().toLowerCase(), "#6554c0");
+                    chai.assert.equal(picker.getFieldValue("FORMAT"), format === "invalid" ? "rgb" : format);
+                    chai.assert.equal(pxtblockly.getColorPickerColor(picker), "#7F3FBF");
+                    const mutation = value.querySelector("mutation");
+                    chai.assert.equal(mutation.getAttribute("color"), "#6554C0");
+                    chai.assert.isTrue(shouldDuplicateOnDrag(picker));
+                    mutation.removeAttribute("hue");
+                    mutation.removeAttribute("saturation");
+                    mutation.removeAttribute("value");
+                    const restored = Blockly.Xml.domToBlock(value.firstElementChild, workspace) as pxtblockly.ColorPickerBlock;
+                    restored.updateBeforeRender();
+                    chai.assert.include(restored.getField("PREVIEW").getText(), "#7F3FBF");
+                    restored.dispose();
+                    picker.setFieldValue("rgb", "FORMAT");
+                    chai.assert.deepEqual([0, 1, 2].map(i => Math.round(Number(picker.getInputTargetBlock("INPUT" + i).getFieldValue("NUM")))), [127, 63, 191]);
+                    picker.getInputTargetBlock("INPUT0").setFieldValue("255", "NUM");
+                    picker.updateColorPreview();
+                    chai.assert.include(picker.getField("PREVIEW").getText(), "#FF3FBF");
+                    // An expression has no statically known preview, even if another channel is literal.
+                    const input = picker.getInput("INPUT0");
+                    input.connection.setShadowDom(null);
+                    chai.assert.isUndefined(pxtblockly.getColorPickerColor(picker));
+                    picker.updateColorPreview();
+                    chai.assert.isFalse(preview.isVisible());
+                    picker.dispose();
+                }
+            }
+            finally {
+                workspace.dispose();
+            }
+        });
+
+        it("should share named picker defaults without taking another contributor's settings", async () => {
+            const info = await getBlocksInfoAsync();
+            const contributor = (id: string, color: string, format: string, value: string): pxtc.SymbolInfo => ({
+                name: id, namespace: "test", fileName: "test.ts", kind: pxtc.SymbolKind.Function, retType: "number",
+                attributes: {
+                    blockId: id, builtinBlockId: "makecode_color_picker", color,
+                    paramFieldEditorOptions: { value: { format } },
+                    paramDefl: { value }, callingConvention: pxtc.ir.CallingConvention.Plain
+                },
+                parameters: [{ name: "value", type: "number", description: "", default: value }]
+            });
+            const first = contributor("other_picker", "#008800", "rgb", "0xff0000");
+            const selected = contributor("test_color_picker", "#6554C0", "hex", "0x7f3fbf");
+            const namedInfo = {
+                ...info, blocks: info.blocks.concat(first, selected),
+                blocksById: {
+                    ...info.blocksById, other_picker: first, test_color_picker: selected
+                }
+            };
+            const shadow = pxtblockly.createShadowValue(namedInfo, {
+                definitionName: "color", actualName: "color", type: "number", shadowBlockId: "test_color_picker"
+            }).firstElementChild;
+            const otherShadow = pxtblockly.createShadowValue(namedInfo, {
+                definitionName: "color", actualName: "color", type: "number", shadowBlockId: "other_picker"
+            }).firstElementChild;
+            const standalone = pxtblockly.createToolboxBlock(namedInfo, selected, pxt.blocks.compileInfo(selected));
+            chai.assert.equal(shadow.getAttribute("type"), "makecode_color_picker");
+            chai.assert.equal(shadow.innerHTML, standalone.innerHTML);
+            chai.assert.equal(shadow.querySelector("mutation").getAttribute("color"), "#6554C0");
+            chai.assert.equal(otherShadow.querySelector("mutation").getAttribute("color"), "#008800");
+            chai.assert.equal(shadow.querySelector('field[name="FORMAT"]').textContent, "hex");
+            chai.assert.equal(shadow.querySelector('field[name="TEXT"]').textContent, "#7F3FBF");
+            const workspace = new Blockly.Workspace();
+            try {
+                const picker = Blockly.Xml.domToBlock(shadow, workspace);
+                const unmarked = Blockly.Xml.domToBlock(otherShadow, workspace);
+                const standalonePicker = Blockly.Xml.domToBlock(pxtblockly.createToolboxBlock(namedInfo, selected, pxt.blocks.compileInfo(selected)), workspace);
+                chai.assert.isTrue(shouldDuplicateOnDrag(picker));
+                chai.assert.isTrue(shouldDuplicateOnDrag(unmarked));
+                chai.assert.isFalse(shouldDuplicateOnDrag(standalonePicker));
+                const restored = Blockly.Xml.domToBlock(Blockly.Xml.blockToDom(picker, true) as Element, workspace);
+                chai.assert.isTrue(shouldDuplicateOnDrag(restored));
+            }
+            finally {
+                workspace.dispose();
+            }
+        });
+
         it("should handle the text blocks", (done: () => void) => {
             blockTestAsync("text").then(done, done);
         });
@@ -503,6 +892,10 @@ describe("blockly compiler", function () {
 
         it("should handle functions that return values", (done: () => void) => {
             blockTestAsync("function_output").then(done, done);
+        });
+
+        it("should ignore nullish types when inferring function return types", (done: () => void) => {
+            blockTestAsync("function_nullish_return").then(done, done);
         });
 
         it("should output a return type for recursive functions", (done: () => void) => {

@@ -23,14 +23,16 @@ import { initOnStart } from "./builtins/misc";
 import { initContextMenu } from "./contextMenu";
 import { renderCodeCard } from "./codecardRenderer";
 import { FieldDropdown } from "./fields/field_dropdown";
+import { COLOR_PICKER_BLOCK_TYPE } from "./plugins/colorpicker";
 import { setDraggableShadowBlocks, setDuplicateOnDrag, setDuplicateOnDragStrategy } from "./plugins/duplicateOnDrag";
-import { initAccessibleBlocksCopyPasteContextMenu, initCopyPaste } from "./copyPaste";
+import { initCopyPaste } from "./copyPaste";
 export { initCopyPaste } from "./copyPaste";
 import { FieldVariable } from "./plugins/newVariableField/fieldVariable";
 import { ArgumentReporterBlock, FieldArgumentReporter, setArgumentReporterLocalizeFunction } from "./plugins/functions";
 import { getArgumentReporterParent } from "./plugins/functions/utils";
 import { isFunctionDefinition } from "./compiler/util";
 import { AUTO_DISABLED_REASON } from "./compiler/compiler";
+import { DEFAULT_LED_COLORS, FieldLEDMatrixColorPicker, getDefaultColorNames } from "./fields/field_ledmatrix_colorPicker";
 
 export const DRAGGABLE_PARAM_INPUT_PREFIX = "HANDLER_DRAG_PARAM_";
 
@@ -109,7 +111,10 @@ export function blockSymbol(type: string): pxtc.SymbolInfo {
 export function injectBlocks(blockInfo: pxtc.BlocksInfo): pxtc.SymbolInfo[] {
     cachedBlockInfo = blockInfo;
 
-    setDraggableShadowBlocks(blockInfo.blocks.filter(fn => fn.attributes.duplicateShadowOnDrag).map(fn => fn.attributes.blockId));
+    setDraggableShadowBlocks([
+        COLOR_PICKER_BLOCK_TYPE,
+        ...blockInfo.blocks.filter(fn => fn.attributes.duplicateShadowOnDrag).map(fn => fn.attributes.blockId)
+    ]);
 
     setArgumentReporterLocalizeFunction((arg, block) => {
         return localizeArgumentReporter(blockInfo, arg, block);
@@ -142,11 +147,15 @@ function injectBlockDefinition(info: pxtc.BlocksInfo, fn: pxtc.SymbolInfo, comp:
     }
 
     let hash = JSON.stringify(fn);
-    if (cachedBlocks[id] && cachedBlocks[id].hash == hash) {
+    const cached = cachedBlocks[id];
+    const ownsDefinition = !!cached && Blockly.Blocks[id] === cached.block;
+    if (ownsDefinition && cached.hash === hash) {
         return true;
     }
 
-    if (Blockly.Blocks[fn.attributes.blockId]) {
+    // Workspace reloads can refresh metadata for a definition we already own.
+    const sameSymbol = ownsDefinition && !!fn.qName && cached.fn.qName === fn.qName;
+    if (Blockly.Blocks[id] && !sameSymbol) {
         pxt.error("duplicate block definition: " + id);
         return false;
     }
@@ -203,14 +212,6 @@ function newLabel(part: pxtc.BlockLabel | pxtc.BlockImage): Blockly.Field {
     else {
         return new Blockly.FieldLabel(txt, undefined);
     }
-}
-
-function isSubtype(apis: pxtc.ApisInfo, specific: string, general: string) {
-    if (specific == general) return true
-    let inf = apis.byQName[specific]
-    if (inf && inf.extendsTypes)
-        return inf.extendsTypes.indexOf(general) >= 0
-    return false
 }
 
 function initBlock(block: Blockly.Block, info: pxtc.BlocksInfo, fn: pxtc.SymbolInfo, comp: pxt.blocks.BlockCompileInfo) {
@@ -279,7 +280,9 @@ function initBlock(block: Blockly.Block, info: pxtc.BlocksInfo, fn: pxtc.SymbolI
                 } else {
                     i.setCheck("Variable");
                 }
-
+                // Use zero width space character. Empty strings and null are falsey
+                // which results in the default value being used by Blockly "input i".
+                i.setAriaLabelProvider("\u200b");
             });
 
             comp.handlerArgs.forEach(arg => {
@@ -322,15 +325,76 @@ function initBlock(block: Blockly.Block, info: pxtc.BlocksInfo, fn: pxtc.SymbolI
         }
     });
 
-    const gridTemplateString = fn.attributes.imageLiteral || fn.attributes.gridLiteral;
+    const gridTemplateString = fn.attributes.imageLiteral || fn.attributes.gridLiteral || fn.attributes.colorGridLiteral;
     if (gridTemplateString) {
         const columns = (fn.attributes.imageLiteralColumns || 5) * gridTemplateString;
         const rows = fn.attributes.imageLiteralRows || 5;
         const scale = fn.attributes.imageLiteralScale;
-        const onColor = fn.attributes.gridLiteralOnColor;
-        const offColor = fn.attributes.gridLiteralOffColor;
+
+        let colors: string[];
+        let colorNames: string[] = [];
+
+        if (fn.attributes.gridLiteralUseProjectPalette) {
+            colors = pxt.appTarget.runtime.palette!;
+            colorNames = colors.map((c, i) => i === 0 ? lf("{id:color}transparency") : pxt.U.lf("{id:color}color {0}", i));
+        }
+        else if (fn.attributes.gridLiteralPalette) {
+            colors = fn.attributes.gridLiteralPalette.split(",").map(c => c.trim());
+        }
+        else if (fn.attributes.gridLiteralOnColor || fn.attributes.gridLiteralOffColor) {
+            colors = [
+                fn.attributes.gridLiteralOffColor || "#000000",
+                fn.attributes.gridLiteralOnColor || "#ffffff"
+            ];
+            colorNames = [lf("off"), lf("on")];
+        }
+        else {
+            colors = ["#000000", ...DEFAULT_LED_COLORS];
+            colorNames = [lf("off"), ...getDefaultColorNames()];
+        }
+
+        if (fn.attributes.gridLiteralPaletteNames) {
+            colorNames = fn.attributes.gridLiteralPaletteNames.split(",").map(c => pxt.U.rlf(`{id:color}${c.trim()}`));
+        }
+
+        for (let i = 0; i < colors.length; i++) {
+            if (!colorNames[i]) {
+                colorNames[i] = colors[i];
+            }
+        }
+
+
+        const topInput = block.inputList[block.inputList.length - 1];
+
+        if (fn.attributes.colorGridLiteral) {
+            // color 0 is the off color, so we don't need it to be in the color picker
+            topInput.appendField(
+                new FieldLEDMatrixColorPicker(
+                    info,
+                    colors?.slice(1),
+                    colorNames?.slice(1),
+                    !!fn.attributes.gridLiteralUseProjectPalette
+                ),
+                "ON_COLOR"
+            );
+        }
+
         let ri = block.appendDummyInput();
-        ri.appendField(new FieldLedMatrix("", { columns, rows, scale, onColor, offColor }), "LEDS");
+        ri.appendField(
+            new FieldLedMatrix("", {
+                columns,
+                rows,
+                scale,
+                colors,
+                colorNames,
+                verticalSpacing: fn.attributes.gridLiteralVerticalSpacing,
+                horizontalSpacing: fn.attributes.gridLiteralHorizontalSpacing,
+                borderRadius: fn.attributes.gridLiteralBorderRadius,
+                hasOffColor: !!fn.attributes.gridLiteralOffColor,
+                isColorMatrix: !!fn.attributes.colorGridLiteral
+            }),
+            "LEDS"
+        );
     }
 
     if (fn.attributes.inlineInputMode === "external") {
@@ -386,6 +450,7 @@ function initBlock(block: Blockly.Block, info: pxtc.BlocksInfo, fn: pxtc.SymbolI
             let inputName: string;
             let inputCheck: string | string[];
             let hasParameter = false;
+            let inputParameter: pxt.blocks.BlockParameter;
 
             inputParts.forEach(part => {
                 if (part.kind !== "param") {
@@ -428,22 +493,28 @@ function initBlock(block: Blockly.Block, info: pxtc.BlocksInfo, fn: pxtc.SymbolI
                     let typeInfo = pxt.Util.lookup(info.apis.byQName, pr.type)
 
                     hasParameter = true;
+                    inputParameter = pr;
                     const defName = pr.definitionName;
                     const actName = pr.actualName;
 
-                    let isEnum = typeInfo && typeInfo.kind == pxtc.SymbolKind.Enum
-                    let isFixed = typeInfo && !!typeInfo.attributes.fixedInstances && !pr.shadowBlockId;
+                    const isEnum = typeInfo && typeInfo.kind == pxtc.SymbolKind.Enum
+                    const isFixed = typeInfo && !!typeInfo.attributes.fixedInstances && !pr.shadowBlockId;
                     let isConstantShim = !!fn.attributes.constantShim;
                     let isCombined = pr.type == "@combined@"
                     let customField = pr.fieldEditor;
                     let fieldLabel = defName.charAt(0).toUpperCase() + defName.slice(1);
                     let fieldType = pr.type;
+                    const fieldOptions = pr.fieldOptions;
+                    const pickerSymbols = pxt.blocks.getGridPickerDropdownValues(info.apis, pr);
 
-                    if (isEnum || isFixed || isConstantShim || isCombined) {
+                    if (pickerSymbols || isEnum || isFixed || isConstantShim || isCombined) {
                         let syms: pxtc.SymbolInfo[];
 
-                        if (isEnum) {
-                            syms = getEnumDropdownValues(info.apis, pr.type);
+                        if (pickerSymbols) {
+                            syms = pickerSymbols;
+                        }
+                        else if (isEnum) {
+                            syms = pxt.blocks.getEnumDropdownValues(info.apis, pr.type);
                         }
                         else if (isFixed) {
                             syms = getFixedInstanceDropdownValues(info.apis, typeInfo.qName);
@@ -456,7 +527,7 @@ function initBlock(block: Blockly.Block, info: pxtc.BlocksInfo, fn: pxtc.SymbolI
                         }
 
                         if (syms.length == 0) {
-                            pxt.error(`no instances of ${typeInfo.qName} found`)
+                            pxt.error(`no instances of ${typeInfo?.qName || fieldType} found`)
                         }
                         const dd: Blockly.MenuOption[] = syms.map(v => {
                             let k = v.attributes.block || v.attributes.blockId || v.name;
@@ -472,16 +543,26 @@ function initBlock(block: Blockly.Block, info: pxtc.BlocksInfo, fn: pxtc.SymbolI
                                     alt: k,
                                     width: 36,
                                     height: 36,
-                                    value: v.name
+                                    value: v.name,
+                                    tags: getSymbolPickerTags(info, v)
                                 } : k,
-                                v.namespace + "." + v.name
+                                v.namespace + "." + v.name,
+                                v.attributes.ariaLabel
                             ];
                         });
+                        // Defaults can name a constant alias (such as SURVIVAL for GameMode.Survival), so map
+                        // those to the option they stand for. Defaults that already match an option are left alone.
+                        const resolveDefault = (value: string) => {
+                            if (!value || dd.some(option => option[1] === value)) return value;
+                            const identity = info.apis.byQName[value]?.attributes.enumIdentity;
+                            return identity && dd.some(option => option[1] === identity) ? identity : value;
+                        };
+                        const defaultValue = resolveDefault(pr.defaultValue);
                         // if a value is provided, move it first
-                        if (pr.defaultValue) {
+                        if (defaultValue) {
                             let shadowValueIndex = -1;
                             dd.some((v, i) => {
-                                if (v[1] === (pr as pxt.blocks.BlockParameter).defaultValue) {
+                                if (v[1] === defaultValue) {
                                     shadowValueIndex = i;
                                     return true;
                                 }
@@ -494,15 +575,18 @@ function initBlock(block: Blockly.Block, info: pxtc.BlocksInfo, fn: pxtc.SymbolI
                         }
 
                         if (customField) {
-                            let defl = fn.attributes.paramDefl[actName] || "";
+                            let defl = resolveDefault(fn.attributes.paramDefl[actName] || "");
+                            const optionTags: pxt.Map<string[]> = {};
+                            syms.forEach(symbol => optionTags[symbol.qName] = getSymbolPickerTags(info, symbol));
                             const options = {
                                 data: dd,
                                 colour: color,
                                 label: fieldLabel,
                                 type: fieldType,
-                                blocksInfo: info
+                                blocksInfo: info,
+                                optionTags
                             } as FieldCustomDropdownOptions;
-                            pxt.Util.jsonMergeFrom(options, fn.attributes.paramFieldEditorOptions && fn.attributes.paramFieldEditorOptions[actName] || {});
+                            pxt.Util.jsonMergeFrom(options, fieldOptions || {});
                             fields.push(namedField(createFieldEditor(customField, defl, options), defName));
                         }
                         else
@@ -516,7 +600,7 @@ function initBlock(block: Blockly.Block, info: pxtc.BlocksInfo, fn: pxtc.SymbolI
                             type: fieldType,
                             blocksInfo: info
                         } as FieldCustomOptions;
-                        pxt.Util.jsonMergeFrom(options, fn.attributes.paramFieldEditorOptions && fn.attributes.paramFieldEditorOptions[pr.actualName] || {});
+                        pxt.Util.jsonMergeFrom(options, fieldOptions || {});
                         fields.push(namedField(createFieldEditor(customField, defl, options), pr.definitionName));
                     } else {
                         inputName = defName;
@@ -542,6 +626,7 @@ function initBlock(block: Blockly.Block, info: pxtc.BlocksInfo, fn: pxtc.SymbolI
 
                 input = block.appendValueInput(inputName);
                 input.setAlign(Blockly.inputs.Align.LEFT);
+                if (inputParameter) applyInputLabel(input, inputParameter);
             }
             else if (expanded) {
                 const prefix = hasParameter ? optionalInputWithFieldPrefix : optionalDummyInputPrefix;
@@ -633,6 +718,7 @@ function init(blockInfo: pxtc.BlocksInfo) {
     initText();
     initComments();
     initTooltip();
+    initAccessibilityMessages();
 
     // in safari on ios, Blockly isn't always great at clearing touch
     // identifiers. for most browsers this doesn't matter because the
@@ -648,10 +734,6 @@ function init(blockInfo: pxtc.BlocksInfo) {
             })
         });
     }
-}
-
-export function initAccessibleBlocksContextMenuItems() {
-    initAccessibleBlocksCopyPasteContextMenu()
 }
 
 
@@ -722,7 +804,143 @@ export function setOutputCheck(block: Blockly.Block, retType: string, info: pxtc
 }
 
 function initComments() {
-    Blockly.Msg.WORKSPACE_COMMENT_DEFAULT_TEXT = '';
+    // Exposed to screen readers as placeholder text, but hidden from sighted users via
+    // the .blocklyCommentText::placeholder rule in blockly-core.less (no visual change).
+    Blockly.Msg.WORKSPACE_COMMENT_DEFAULT_TEXT = lf("Add a comment");
+}
+
+function initAccessibilityMessages() {
+    // Translatable overrides for Blockly's built-in keyboard-navigation strings.
+    // Excludes text used only in the shortcut dialog that we don't use.
+    Object.assign(Blockly.Msg, {
+        // Modifier and key names — read by Blockly's shortcut formatter when
+        // rendering shortcut hints (e.g. in the move/copy hint toasts).
+        CONTROL_KEY: lf("{id:keyboard symbol}Control"),
+        COMMAND_KEY: lf("{id:keyboard symbol}Command"),
+        OPTION_KEY: lf("{id:keyboard symbol}Option"),
+        ALT_KEY: lf("{id:keyboard symbol}Alt"),
+        ENTER_KEY: lf("{id:keyboard symbol}Enter"),
+        BACKSPACE_KEY: lf("{id:keyboard symbol}Backspace"),
+        DELETE_KEY: lf("{id:keyboard symbol}Delete"),
+        ESCAPE: lf("{id:keyboard symbol}Escape"),
+        TAB_KEY: lf("{id:keyboard symbol}Tab"),
+        SHIFT_KEY: lf("{id:keyboard symbol}Shift"),
+        CAPS_LOCK_KEY: lf("{id:keyboard symbol}Caps Lock"),
+        SPACE_KEY: lf("{id:keyboard symbol}Space"),
+        PAGE_UP_KEY: lf("{id:keyboard symbol}Page Up"),
+        PAGE_DOWN_KEY: lf("{id:keyboard symbol}Page Down"),
+        END_KEY: lf("{id:keyboard symbol}End"),
+        HOME_KEY: lf("{id:keyboard symbol}Home"),
+        INSERT_KEY: lf("{id:keyboard symbol}Insert"),
+        PAUSE_KEY: lf("{id:keyboard symbol}Pause"),
+        CONTEXT_MENU_KEY: lf("{id:keyboard symbol}≣ Menu"),
+        UNNAMED_KEY: lf("{id:keyboard symbol}unnamed"),
+        // Keyboard nav hints (toasts).
+        HELP_PROMPT: lf("Press %1 for help on keyboard controls."),
+        KEYBOARD_NAV_UNCONSTRAINED_MOVE_HINT: lf("Hold %1 and use arrow keys to move freely, then %2 to accept the position."),
+        KEYBOARD_NAV_CONSTRAINED_MOVE_HINT: lf("Use the arrow keys to move, then %1 to accept the position."),
+        KEYBOARD_NAV_COPIED_HINT: lf("Copied. Press %1 to paste."),
+        KEYBOARD_NAV_CUT_HINT: lf("Cut. Press %1 to paste."),
+        KEYBOARD_NAV_BLOCK_NAVIGATION_HINT: lf("Use %1 to navigate inside of blocks."),
+        KEYBOARD_NAV_WORKSPACE_NAVIGATION_HINT: lf("Use the arrow keys to navigate."),
+        KEYBOARD_NAV_FLYOUT_LABEL_HINT: lf("Use the arrow keys to navigate to a block, or press %1 to go to the next heading."),
+        SCREENREADER_HINT: lf("Use the arrow keys to navigate. Press %1 to toggle screenreader accessibility mode."),
+        // Aria labels for the workspace tree.
+        WORKSPACE_LABEL_PLAIN: lf("Blocks workspace."),
+        WORKSPACE_ROLEDESCRIPTION: lf("workspace"),
+        WORKSPACE_LABEL_1_STACK: lf("1 stack of blocks"),
+        WORKSPACE_LABEL_MANY_STACKS: lf("%1 stacks of blocks"),
+        WORKSPACE_LABEL_MUTATOR_WORKSPACE: lf("Block editor workspace"),
+        WORKSPACE_LABEL_FLYOUT_WORKSPACE: lf("%1 blocks"),
+        // Workspace contents announcement (the 'I' announce-info shortcut).
+        WORKSPACE_CONTENTS_BLOCKS_ZERO: lf("No blocks%2 in workspace."),
+        WORKSPACE_CONTENTS_BLOCKS_ONE: lf("One stack of blocks%2 in workspace."),
+        WORKSPACE_CONTENTS_BLOCKS_MANY: lf("%1 stacks of blocks%2 in workspace."),
+        WORKSPACE_CONTENTS_COMMENTS_ONE: lf(" and one comment"),
+        WORKSPACE_CONTENTS_COMMENTS_MANY: lf(" and %1 comments"),
+        // Aria labels for blocks.
+        BLOCK_LABEL_BEGIN_STACK: lf("Begin stack"),
+        BLOCK_LABEL_BEGIN_PREFIX: lf("Begin %1"),
+        BLOCK_LABEL_TOOLBOX_CATEGORY: lf("%1 category"),
+        BLOCK_LABEL_DISABLED: lf("{id:block state}disabled"),
+        BLOCK_LABEL_COLLAPSED: lf("{id:block state}collapsed"),
+        BLOCK_LABEL_REPLACEABLE: lf("{id:block state}replaceable"),
+        BLOCK_LABEL_HAS_INPUT: lf("has input"),
+        BLOCK_LABEL_HAS_INPUTS: lf("has inputs"),
+        BLOCK_LABEL_HAS_BRANCHES: lf("has %1 branches"),
+        BLOCK_LABEL_STATEMENT: lf("{id:block role}statement"),
+        BLOCK_LABEL_CONTAINER: lf("{id:block role}container"),
+        BLOCK_LABEL_VALUE: lf("{id:block role}value"),
+        BLOCK_LABEL_STACK_BLOCKS: lf("%1 stack blocks"),
+        // Aria labels for inputs. Only keys read by Blockly's own block code
+        // (for blocks PXT exposes unchanged) belong here; PXT-custom blocks
+        // set aria labels directly via setAriaLabelProvider / ariaLabelText.
+        INPUT_LABEL_INDEX: lf("input %1"),
+        INPUT_LABEL_VALUE: lf("{id:block position}value position"),
+        INPUT_LABEL_STATEMENT: lf("{id:block position}statement position"),
+        INPUT_LABEL_END_STATEMENT: lf("End %1"),
+        INPUT_LABEL_EMPTY: lf("Empty"),
+        INPUT_LABEL_VALUE_A: lf("first value"),                  // logic_compare
+        INPUT_LABEL_VALUE_B: lf("second value"),                 // logic_compare
+        INPUT_LABEL_CONDITION_A: lf("first condition"),          // logic_operation
+        INPUT_LABEL_CONDITION_B: lf("second condition"),         // logic_operation
+        INPUT_LABEL_NUMBER_A: lf("first value"),                // math_arithmetic
+        INPUT_LABEL_NUMBER_B: lf("second value"),               // math_arithmetic
+        INPUT_LABEL_MATH_DIVIDEND: lf("dividend"),               // math_modulo
+        INPUT_LABEL_MATH_DIVISOR: lf("divisor"),                 // math_modulo
+        INPUT_LABEL_LOOP_TIMES: lf("number of times to repeat"), // controls_repeat_ext
+        INPUT_LABEL_TEXT_JOIN_ITEM: lf("value %1"),              // text_join
+        // Generic aria labels.
+        ARIA_LABEL_BUTTON: lf("button"),
+        ARIA_LABEL_COMMENT: lf("Comment"),
+        ARIA_LABEL_COMMENT_COLLAPSE: lf("Collapse Comment"),
+        ARIA_LABEL_COMMENT_EXPAND: lf("Expand Comment"),
+        ARIA_LABEL_HEADING: lf("heading"),
+        // Field type labels for screen readers.
+        ARIA_TYPE_FIELD_CHECKBOX: lf("checkbox"),
+        ARIA_TYPE_FIELD_DROPDOWN: lf("dropdown"),
+        ARIA_TYPE_FIELD_GRID: lf("grid dropdown"),
+        ARIA_TYPE_FIELD_IMAGE: lf("image"),
+        ARIA_TYPE_FIELD_INPUT: lf("{id:field type}input"),
+        ARIA_TYPE_FIELD_NUMBER: lf("{id:field type}number"),
+        ARIA_TYPE_FIELD_TEXT_INPUT: lf("{id:field type}text"),
+        // Field state labels.
+        FIELD_LABEL_CHECKBOX_CHECKED: lf("{id:checkbox}Checked"),
+        FIELD_LABEL_CHECKBOX_UNCHECKED: lf("{id:checkbox}Not checked"),
+        FIELD_LABEL_EDIT_PREFIX: lf("Edit %1"),
+        FIELD_LABEL_EMPTY: lf("empty"),
+        FIELD_LABEL_OPTION_INDEX: lf("{id:dropdown}Option %1"),
+        FIELD_LABEL_VARIABLE: lf("Variable '%1'"),
+        // Bubble labels.
+        BUBBLE_LABEL_COMMENT: lf("Comment: %1"),
+        BUBBLE_LABEL_WARNING: lf("Warning: %1"),
+        // Icon labels.
+        ICON_LABEL_COMMENT_CLOSED: lf("Open Comment"),
+        ICON_LABEL_COMMENT_OPEN: lf("Close Comment"),
+        ICON_LABEL_DEFAULT: lf("Icon"),
+        ICON_LABEL_MUTATOR_CLOSED: lf("Edit this block"),
+        ICON_LABEL_MUTATOR_OPEN: lf("Close block editor"),
+        ICON_LABEL_WARNING_CLOSED: lf("Open Warning"),
+        ICON_LABEL_WARNING_OPEN: lf("Close Warning"),
+        // Move-mode announcements.
+        ANNOUNCE_MOVE_WORKSPACE: lf("Moving %1 on workspace."),
+        ANNOUNCE_MOVE_BEFORE: lf("Moving %1 before %2."),
+        ANNOUNCE_MOVE_AFTER: lf("Moving %1 after %2."),
+        ANNOUNCE_MOVE_INSIDE: lf("Moving %1 inside %2."),
+        ANNOUNCE_MOVE_AROUND: lf("Moving %1 around %2."),
+        ANNOUNCE_MOVE_TO: lf("Moving %1 to %2."),
+        ANNOUNCE_MOVE_OF: lf("%1 of %2"),
+        ANNOUNCE_MOVE_CANCELED: lf("Canceled movement."),
+        // Block info announcements (the 'I' / Shift+I shortcuts).
+        CURRENT_BLOCK_ANNOUNCEMENT: lf("Current block: %1"),
+        PARENT_BLOCKS_ANNOUNCEMENT: lf("Parent blocks: %1"),
+        NO_PARENT_ANNOUNCEMENT: lf("Current block has no parent"),
+        // Screenreader mode toggle (Alt/Option+Shift+A).
+        SCREENREADER_MODE_ENABLED: lf("Screenreader mode is on, press %1 to turn it off"),
+        SCREENREADER_MODE_DISABLED: lf("Screenreader mode is off, press %1 to turn it on"),
+        // Used for Blockly's toast close aria label.
+        CLOSE: lf("Close"),
+    });
 }
 
 function initTooltip() {
@@ -822,16 +1040,19 @@ function namedField(field: Blockly.Field, name: string): NamedField {
     return { field, name };
 }
 
-function getEnumDropdownValues(apis: pxtc.ApisInfo, enumName: string) {
-    return pxt.Util.values(apis.byQName).filter(sym => sym.namespace === enumName && !sym.attributes.blockHidden);
+function applyInputLabel(input: Blockly.Input, parameter: pxt.blocks.BlockParameter) {
+    const label = (parameter.labelLocalizationKey && pxtc.getBlockTranslationsCacheKey(parameter.labelLocalizationKey)) || parameter.label;
+    if (!label) return;
+
+    input.setAriaLabelProvider(label);
 }
 
-export function getFixedInstanceDropdownValues(apis: pxtc.ApisInfo, qName: string) {
-    const symbols = pxt.Util.values(apis.byQName).filter(sym => sym.kind === pxtc.SymbolKind.Variable
-        && sym.attributes.fixedInstance
-        && isSubtype(apis, sym.retType, qName))
-        .sort((l, r) => (r.attributes.weight || 50) - (l.attributes.weight || 50))
-    return symbols
+function getSymbolPickerTags(info: pxtc.BlocksInfo, symbol: pxtc.SymbolInfo): string[] {
+    return pxt.sprite.getSymbolTags(info.apis, symbol).map(tag => tag.toLowerCase());
+}
+
+export function getFixedInstanceDropdownValues(apis: pxtc.ApisInfo, qName: string): pxtc.SymbolInfo[] {
+    return pxt.blocks.getFixedInstanceDropdownValues(apis, qName);
 }
 
 export function generateIcons(instanceSymbols: pxtc.SymbolInfo[]) {

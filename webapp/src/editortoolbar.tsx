@@ -28,7 +28,8 @@ interface EditorToolbarState {
 
 export class EditorToolbar extends data.Component<ISettingsProps, EditorToolbarState> {
     protected compileTimeout: number;
-    private compileBtnDropdown: React.RefObject<sui.DropdownMenu>;
+    private computerCompileBtn: React.RefObject<sui.DropdownMenu>;
+    private mobileCompileBtn: React.RefObject<sui.DropdownMenu>;
 
     constructor(props: ISettingsProps) {
         super(props);
@@ -46,8 +47,9 @@ export class EditorToolbar extends data.Component<ISettingsProps, EditorToolbarS
         this.toggleCollapsed = this.toggleCollapsed.bind(this);
         this.cloudButtonClick = this.cloudButtonClick.bind(this);
 
-        this.compileBtnDropdown = React.createRef();
-        
+        this.computerCompileBtn = React.createRef();
+        this.mobileCompileBtn = React.createRef();
+
         this.state = {
             compileState: null
         };
@@ -142,7 +144,8 @@ export class EditorToolbar extends data.Component<ISettingsProps, EditorToolbarS
     }
 
     componentWillUnmount() {
-        if (this.compileTimeout) clearTimeout(this.compileTimeout);
+        super.componentWillUnmount();
+        if (this.compileTimeout) clearTimeout(this.compileTimeout)
     }
 
     private getCollapsedState(): string {
@@ -218,8 +221,8 @@ export class EditorToolbar extends data.Component<ISettingsProps, EditorToolbarS
         const hasUndo = this.props.parent.editor.hasUndo();
         const hasRedo = this.props.parent.editor.hasRedo();
         return [
-            <EditorToolbarButton icon='xicon undo' className={`editortools-btn undo-editortools-btn ${!hasUndo ? 'disabled' : ''}`} title={lf("Undo")} ariaLabel={lf("{0}, {1}", lf("Undo"), !hasUndo ? lf("Disabled") : "")} onButtonClick={this.undo} view={this.getViewString(view)} key="undo" />,
-            <EditorToolbarButton icon='xicon redo' className={`editortools-btn redo-editortools-btn ${!hasRedo ? 'disabled' : ''}`} title={lf("Redo")} ariaLabel={lf("{0}, {1}", lf("Redo"), !hasRedo ? lf("Disabled") : "")} onButtonClick={this.redo} view={this.getViewString(view)} key="redo" />
+            <EditorToolbarButton icon='xicon undo' className={`editortools-btn undo-editortools-btn ${!hasUndo ? 'disabled' : ''}`} ariaDisabled={!hasUndo} ariaLabel={lf("{0}, {1}", lf("Undo"), !hasUndo ? lf("Disabled") : "")} onButtonClick={this.undo} view={this.getViewString(view)} key="undo" />,
+            <EditorToolbarButton icon='xicon redo' className={`editortools-btn redo-editortools-btn ${!hasRedo ? 'disabled' : ''}`} ariaDisabled={!hasRedo} ariaLabel={lf("{0}, {1}", lf("Redo"), !hasRedo ? lf("Disabled") : "")} onButtonClick={this.redo} view={this.getViewString(view)} key="redo" />
         ];
     }
 
@@ -237,7 +240,7 @@ export class EditorToolbar extends data.Component<ISettingsProps, EditorToolbarS
 
     protected onDownloadButtonClick = async () => {
         pxt.tickEvent("editortools.downloadbutton", { collapsed: this.getCollapsedState() }, { interactiveConsent: true });
-        if (this.shouldShowPairingDialogOnDownload()
+        if (this.props.parent.shouldShowPairingDialogOnDownload()
             && !pxt.packetio.isConnected()
             && !pxt.packetio.isConnecting()
         ) {
@@ -246,7 +249,7 @@ export class EditorToolbar extends data.Component<ISettingsProps, EditorToolbarS
         this.compile();
     }
 
-    protected onFileDownloadClick = async () => {
+    protected onFileDownloadClick = async (returnFocusCallback: () => void) => {
         // Matching the tick in the call to compile() above for historical reasons
         pxt.tickEvent("editortools.download", { collapsed: this.getCollapsedState() }, { interactiveConsent: true });
         pxt.tickEvent("editortools.downloadasfile", { collapsed: this.getCollapsedState() }, { interactiveConsent: true });
@@ -254,11 +257,13 @@ export class EditorToolbar extends data.Component<ISettingsProps, EditorToolbarS
         // (this.props.parent as ProjectView).compile(true);
         // Download project files as a package instead of compiling
         await (this.props.parent as ProjectView).saveProjectToFileAsync();
+        returnFocusCallback();
     }
 
-    protected onPairClick = () => {
+    protected onPairClick = async (returnFocusCallback: () => void) => {
         pxt.tickEvent("editortools.pair", undefined, { interactiveConsent: true });
-        this.props.parent.pairAsync();
+        await this.props.parent.pairAsync();
+        returnFocusCallback();
     }
 
     protected onCannotPairClick = async () => {
@@ -298,20 +303,14 @@ export class EditorToolbar extends data.Component<ISettingsProps, EditorToolbarS
         });
     }
 
-    protected onDisconnectClick = () => {
-        cmds.showDisconnectAsync();
+    protected onDisconnectClick = async (returnFocusCallback: () => void) => {
+        await cmds.showDisconnectAsync();
+        returnFocusCallback()
     }
 
     protected onHelpClick = () => {
         pxt.tickEvent("editortools.downloadhelp");
         window.open(pxt.appTarget.appTheme.downloadDialogTheme?.downloadMenuHelpURL);
-    }
-
-    protected shouldShowPairingDialogOnDownload = () => {
-        return pxt.appTarget.appTheme.preferWebUSBDownload
-            && pxt.appTarget?.compile?.webUSB
-            && pxt.usb.isEnabled
-            && !userPrefersDownloadFlagSet();
     }
 
     protected getCompileButton(view: View): JSX.Element[] {
@@ -359,7 +358,7 @@ export class EditorToolbar extends data.Component<ISettingsProps, EditorToolbarS
             className={`primary download-button ${downloadButtonClasses}`}
             text={view != View.Mobile ? downloadText : undefined}
             title={compileTooltip}
-            onButtonClick={this.onFileDownloadClick}
+            onButtonClick={() => this.onFileDownloadClick(() => { /* nothing to refocus */ })}
             view='computer'
         />)
 
@@ -390,10 +389,7 @@ export class EditorToolbar extends data.Component<ISettingsProps, EditorToolbarS
         const showProjectRename = !tutorial && !readOnly && !isController
             && !targetTheme.hideProjectRename && !debugging;
         const showProjectRenameReadonly = false; // always allow renaming, even for github projects
-        const compile = pxt.appTarget.compile;
-        const compilesToDownloadableFile = compile.hasHex || compile.saveAsPNG || compile.useUF2;
-        const hasCompileButtonOverride = !!pxt.commands.onDownloadButtonClick;
-        const showCompileBtn = !isTimeMachineEmbed && (compilesToDownloadableFile || hasCompileButtonOverride);
+        const showCompileBtn = !isTimeMachineEmbed && pxt.canDownload();
         const compileLoading = !!compiling;
         const running = simState == SimState.Running;
         const starting = simState == SimState.Starting;
@@ -432,7 +428,7 @@ export class EditorToolbar extends data.Component<ISettingsProps, EditorToolbarS
         }
 
         return <div id="editortools" className="ui" role="region" aria-label={lf("Editor toolbar")}>
-            <div id="downloadArea" role="menubar" className="ui column items" style={{ flex: '0 0 auto' }}>
+            <div id="downloadArea" role="group" aria-label={lf("Download and device connection")} className="ui column items" style={{ flex: '0 0 auto' }}>
                 {showCompileBtn && <div className="ui item portrait hide">
                     {this.getCompileButton(computer)}
                 </div>}
@@ -440,7 +436,7 @@ export class EditorToolbar extends data.Component<ISettingsProps, EditorToolbarS
                     {this.getCompileButton(mobile)}
                 </div>}
             </div>
-            <div id="saveArea" role="menubar" className="ui column items" style={{ flex: '1 1 auto', minWidth: 0, maxWidth: '100%' }}>
+            <div id="saveArea" role="group" aria-label={lf("Save to the cloud")} className="ui column items" style={{ flex: '1 1 auto', minWidth: 0, maxWidth: '100%' }}>
                 {showCompileBtn && <div className="ui item portrait hide" style={{ width: '100%' }}>
                     <div style={{ display: 'flex', alignItems: 'stretch', gap: '1rem', width: '100%', maxWidth: '100%' }}>
                         <div style={{ flex: '0 0 auto' }}>
@@ -464,7 +460,7 @@ export class EditorToolbar extends data.Component<ISettingsProps, EditorToolbarS
                         <identity.CloudSaveStatus headerId={header.id} />
                     </div>
                 </div>} */}
-            <div id="editorToolbarArea" role="menubar" className="ui column items" style={{
+            <div id="editorToolbarArea" role="group" aria-label={lf("Editor tools")} className="ui column items" style={{
                 flex: '0 0 auto',
                 display: 'flex',
                 flexDirection: 'row',
@@ -620,7 +616,7 @@ class EditorToolbarButton extends sui.StatelessUIElement<EditorToolbarButtonProp
 
     renderCore() {
         const { onClick, onButtonClick, role, ...rest } = this.props;
-        return <sui.Button role={role || "menuitem"} {...rest} onClick={this.handleClick} />;
+        return <sui.Button role={role || "button"} {...rest} onClick={this.handleClick} />;
     }
 }
 

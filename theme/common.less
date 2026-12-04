@@ -301,6 +301,40 @@ pre {
             color: var(--pxt-primary-foreground-hover) !important;
         }
     }
+
+    .file-list-item {
+        display: flex;
+        flex-direction: row;
+        align-items: center;
+
+        .file-list-item-contents {
+            flex-grow: 1;
+        }
+
+        .button:focus-visible {
+            outline: @editorFocusBorderSize solid var(--pxt-focus-border);
+            outline-offset: 2px;
+        }
+
+        &.nested {
+            font-size: 0.9rem;
+            padding-left: 2rem;
+        }
+
+        & > i.icon.chevron {
+            margin-right: 0;
+            margin-left: 0.5rem;
+        }
+
+        & > i.icon.folder {
+            margin-right: 0.3rem;
+        }
+
+        &:focus-visible {
+            outline-offset: -3px;
+            outline: @editorFocusBorderSize solid var(--pxt-focus-border);
+        }
+    }
 }
 
 .filemenu .nested.item {
@@ -367,6 +401,11 @@ div.simframe > iframe {
     width: 0 !important;
 }
 
+// A permanent simulator extension frame hidden while the simulator is collapsed.
+div.simframe.simHidden {
+    display: none !important;
+}
+
 /* Menu */
 // The classname .menubar is also used by monaco. This rule just negates the clashing
 // values
@@ -410,13 +449,15 @@ div.simframe > iframe {
 .menubar {
     .left.menu, .right.menu, .center.menu {
         display: flex;
-        flex: 1;
+        flex-grow: 1;
     }
     .right.menu {
         justify-content: flex-end;
+        flex-shrink: 0;
     }
     .center.menu {
         justify-content: center;
+        flex-shrink: 0;
     }
 
     .ui.item {
@@ -449,6 +490,7 @@ div.simframe > iframe {
 
     ul.common-menu-dropdown-pane {
         overflow-y: auto;
+        overflow-x: hidden;
         max-height: calc(100vh - @mainMenuHeight);
     }
 
@@ -917,6 +959,19 @@ Avatar
     width: 0;
 }
 
+.common-menu-dropdown-pane li.common-menu-dropdown-item.common-button.github-menuitem {
+    padding: 8px 18px;
+
+    .avatar img {
+        position: relative;
+        left: -0.25em;
+        width: 1.5em;
+        height: 1.5em;
+        border-radius: 1.5em;
+        margin-right: 0.45em;
+    }
+}
+
 /* Json editor */
 #pxtJsonEditor .ui.content {
     padding: 1rem;
@@ -1270,7 +1325,7 @@ Field editors
         background-color: var(--pxt-neutral-alpha20);
     }
 
-    .extension-tag.selected {
+    .extension-tag[aria-selected="true"] {
         background-color: var(--pxt-focus-border);
         border-color: var(--pxt-focus-border);
         color: @white
@@ -1715,10 +1770,10 @@ p.ui.font.small {
 
 #root.headless.transparentEditorTools {
     #editortools {
+        position: absolute;
         left: auto;
         height: 5.7rem;
         margin-right: 1rem;
-        bottom: var(--extra-mobile-sim-padding);
     }
 
     #editortools #downloadArea,
@@ -2661,6 +2716,33 @@ button.ui.button.hostmultiplayergame-button {
             // background-color: #4DA64D1A;
             background-image: var(--multiplayer-presence-icon-4) !important;
         }
+    }
+}
+
+.search-input.common-input-wrapper {
+    border-radius: 500rem;
+    height: 3rem;
+
+    .common-input-group {
+        border-radius: 500rem;
+        height: 3rem;
+
+        input {
+            border-radius: 500rem;
+            height: 3rem;
+        }
+
+        &:focus-within:after, &:focus:after {
+            border-radius: 500rem;
+        }
+    }
+
+    i {
+        color: var(--pxt-neutral-foreground2);
+    }
+
+    &.project-manager {
+        max-width: 250px;
     }
 }
 

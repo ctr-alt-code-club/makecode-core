@@ -106,29 +106,37 @@ export class HeaderBar extends data.Component<ISettingsProps, {}> {
     }
 
     getOrganizationLogo(targetTheme: pxt.AppTheme, highContrast?: boolean, view?: string) {
-        if (view === "time-machine") {
+        if (view === "time-machine" || pxt.shell.hideOrganizationLogos()) {
             return <></>;
         }
 
         return <div className="ui item logo organization" aria-hidden="true">
             {targetTheme.organizationWideLogo || targetTheme.organizationLogo
-                ? <img className={`ui logo ${view !== "home" ? "mobile hide" : ""}`} src={targetTheme.organizationWideLogo || targetTheme.organizationLogo} alt={lf("{0} Logo", targetTheme.organization)} />
+                ? <img
+                    className="ui logo mobile hide"
+                    src={targetTheme.organizationWideLogo || targetTheme.organizationLogo}
+                    alt={lf("{0} Logo", targetTheme.organization)}
+                />
                 : <span className="name">{targetTheme.organization}</span>}
-            {targetTheme.organizationLogo && view !== "home" && (<img className={`ui image mobile only`} src={targetTheme.organizationLogo} alt={lf("{0} Logo", targetTheme.organization)} />)}
+            {targetTheme.organizationLogo &&
+                <img
+                    className="ui image mobile only"
+                    src={targetTheme.organizationLogo}
+                    alt={lf("{0} Logo", targetTheme.organization)}
+                />
+            }
         </div>
     }
 
     getTargetLogo(targetTheme: pxt.AppTheme, highContrast?: boolean, view?: string) {
-        if (view === "time-machine") {
+        if (view === "time-machine" || pxt.shell.hideOrganizationLogos()) {
             return <></>;
         }
 
         const shouldLinkHome = pxt.shell.hasHomeScreen() && view !== "home";
 
-        const role = shouldLinkHome ? "menuitem" : "presentation";
-
         // TODO: "sandbox" view components are temporary share page layout
-        return <div aria-hidden={!shouldLinkHome} role={role} className={`ui item logo brand ${view !== "sandbox" && view !== "home" ? "mobile hide" : ""}`}>
+        return <div aria-hidden={!shouldLinkHome} className={`ui item logo brand ${view !== "sandbox" ? "mobile hide" : ""}`}>
             {targetTheme.useTextLogo
             ? (shouldLinkHome
                 ? [<Button className="name menu-button" key="org-name"
@@ -198,7 +206,7 @@ export class HeaderBar extends data.Component<ISettingsProps, {}> {
                 }
                 return <div />;
             case "debugging":
-                return  <sui.MenuItem className="centered" icon="large bug" name="Debug Mode" />
+                return  <sui.MenuItem className="centered" icon="large bug" name={lf("Debug Mode")} />
             case "sandbox":
             case "editor":
             case "time-machine":
@@ -213,7 +221,7 @@ export class HeaderBar extends data.Component<ISettingsProps, {}> {
                             break;
                     }
                 } else {
-                    return <div className="ui item link editor-menuitem" role="menuitem">
+                    return <div className="ui item link editor-menuitem">
                         <container.EditorSelector parent={this.props.parent} sandbox={view === "sandbox"} python={targetTheme.python} languageRestriction={languageRestriction} headless={pxt.appTarget.simulator?.headless} />
                     </div>
                 }
@@ -225,22 +233,22 @@ export class HeaderBar extends data.Component<ISettingsProps, {}> {
     getExitButtons(targetTheme: pxt.AppTheme, view: HeaderBarView, tutorialOptions?: pxt.tutorial.TutorialOptions) {
         switch (view) {
             case "debugging":
-                return <sui.ButtonMenuItem className="exit-debugmode-btn" role="menuitem" icon="external" text={lf("Exit Debug Mode")} textClass="landscape only" onClick={this.toggleDebug} />
+                return <sui.ButtonMenuItem className="exit-debugmode-btn" role="button" icon="external" text={lf("Exit Debug Mode")} textClass="landscape only" onClick={this.toggleDebug} />
             case "sandbox":
-                if (!targetTheme.hideEmbedEdit) return <sui.Item role="menuitem" icon="external" textClass="mobile hide" text={lf("Edit")} onClick={this.launchFullEditor} />
+                if (!targetTheme.hideEmbedEdit) return <sui.Item role="button" icon="external" textClass="mobile hide" text={lf("Edit")} onClick={this.launchFullEditor} />
                 break;
             case "tutorial":
             case "tutorial-tab":
                 const tutorialButtons = [];
                 if (tutorialOptions?.tutorialReportId) {
                     const reportTutorialLabel = lf("Unapproved Content");
-                    tutorialButtons.push(<sui.Item key="tutorial-report" role="menuitem" icon="exclamation triangle"
+                    tutorialButtons.push(<sui.Item key="tutorial-report" role="button" icon="exclamation triangle"
                         className="report-tutorial-btn link-button icon-and-text" textClass="landscape only"
                         text={reportTutorialLabel} ariaLabel={reportTutorialLabel} onClick={this.showReportAbuse} />);
                 }
                 if (!targetTheme.lockedEditor && !tutorialOptions?.metadata?.hideIteration && (view !== "tutorial-tab" || pxt.appTarget.simulator?.headless)) {
                     const exitTutorialLabel = lf("Exit tutorial");
-                    tutorialButtons.push(<sui.Item key="tutorial-exit" role="menuitem" icon="sign out large"
+                    tutorialButtons.push(<sui.Item key="tutorial-exit" role="button" icon="sign out large"
                         className="exit-tutorial-btn link-button icon-and-text" textClass="landscape only"
                         text={exitTutorialLabel} ariaLabel={exitTutorialLabel} onClick={this.exitTutorial} />);
                 }
@@ -254,7 +262,7 @@ export class HeaderBar extends data.Component<ISettingsProps, {}> {
 
     // TODO: eventually unify these components into one menu
     getSettingsMenu = (view: HeaderBarView) => {
-        const { greenScreen, accessibleBlocks, header } = this.props.parent.state;
+        const { greenScreen, header } = this.props.parent.state;
         switch (view){
             case "home":
                 return <projects.ProjectSettingsMenu parent={this.props.parent} />
@@ -264,7 +272,6 @@ export class HeaderBar extends data.Component<ISettingsProps, {}> {
                     <container.SettingsMenu
                         parent={this.props.parent}
                         greenScreen={greenScreen}
-                        accessibleBlocks={accessibleBlocks}
                         showShare={!!header}
                         inBlocks={this.props.parent.isBlocksActive()}
                         inTutorial={this.props.parent.isTutorial()}
@@ -294,9 +301,9 @@ export class HeaderBar extends data.Component<ISettingsProps, {}> {
         // Approximate each tutorial step to be 22 px
         const manyTutorialSteps = view == "tutorial" && (tutorialOptions.tutorialStepInfo.length * 22 > window.innerWidth / 3);
 
-        return <div id="mainmenu" className={`ui borderless fixed menu ${targetTheme.invertedMenu ? `inverted` : ''} ${manyTutorialSteps ? "thin" : ""}`} role="menubar">
+        return <div id="mainmenu" className={`ui borderless fixed menu ${targetTheme.invertedMenu ? `inverted` : ''} ${manyTutorialSteps ? "thin" : ""}`} role="group" aria-label={lf("Main menu")}>
             <div className="left menu">
-                {isNativeHost && <sui.Item className="icon nativeback" role="menuitem" icon="chevron left large" ariaLabel={lf("Back to application")}
+                {isNativeHost && <sui.Item className="icon nativeback" role="button" icon="chevron left large" ariaLabel={lf("Back to application")}
                     onClick={cmds.nativeHostBackAsync} onMouseDown={this.backButtonTouchStart} onMouseUp={this.backButtonTouchEnd} onMouseLeave={this.backButtonTouchEnd} />}
                 {this.getOrganizationLogo(targetTheme, highContrast, view)}
                 <div className="ui item username-display" style={{
@@ -321,8 +328,8 @@ export class HeaderBar extends data.Component<ISettingsProps, {}> {
             </div>}
             <div className="right menu">
                 {this.getExitButtons(targetTheme, view, tutorialOptions)}
-                {showHomeButton && <sui.Item className={`icon openproject ${hasIdentity ? "mobile hide" : ""}`} role="menuitem" title={lf("Home")} icon="home large" ariaLabel={lf("Home screen")} onClick={this.goHome} />}
-                {showShareButton && <sui.Item className="icon shareproject mobile hide" role="menuitem" title={lf("Publish your game to create a shareable link")} icon="share alternate large" ariaLabel={lf("Share Project")} onClick={this.showShareDialog} />}
+                {showHomeButton && <sui.Item className={`icon openproject ${hasIdentity ? "mobile hide" : ""}`} role="button" title={lf("Home")} icon="home large" ariaLabel={lf("Home screen")} onClick={this.goHome} />}
+                {showShareButton && <sui.Item className="icon shareproject mobile hide" role="button" title={lf("Publish your game to create a shareable link")} icon="share alternate large" ariaLabel={lf("Share Project")} onClick={this.showShareDialog} />}
                 {showHelpButton && <container.DocsMenu parent={this.props.parent} editor={activeEditor} inBlocks={this.props.parent.isBlocksActive()} />}
                 {this.getSettingsMenu(view)}
                 {hasIdentity && (view === "home" || view === "editor" || view === "tutorial-tab") && <identity.UserMenu parent={this.props.parent} />}

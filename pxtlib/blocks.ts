@@ -67,6 +67,10 @@ namespace pxt.blocks {
         // For example: parameterName.shadowOptions.columns=5
         shadowOptions?: Map<string>;
 
+        // User-friendly label for screen reader descriptions of this parameter.
+        label?: string;
+        labelLocalizationKey?: string;
+
         // The max and min for numerical inputs (if specified)
         range?: { min: number, max: number };
     }
@@ -85,6 +89,28 @@ namespace pxt.blocks {
         type: string;
         inBlockDef: boolean;
         localizationKey: string;
+    }
+
+    export function parameterDefaultLocalizationKey(qName: string, actualName: string) {
+        return qName ? `${qName}|param|${actualName}|defl` : undefined;
+    }
+
+    export function parameterDefaultToLocalizationString(defaultValue: string, type?: string) {
+        if (!defaultValue) return undefined;
+        if (type === "string" && defaultValue.charAt(0) !== "\"") return defaultValue;
+        if (defaultValue.charAt(0) !== "\"") return undefined;
+
+        try {
+            const value = JSON.parse(defaultValue);
+            return typeof value === "string" ? value : undefined;
+        }
+        catch (e) {
+            return undefined;
+        }
+    }
+
+    export function localizationStringToParameterDefault(value: string) {
+        return JSON.stringify(value);
     }
 
     // Information for blocks that compile to function calls but are defined by vanilla Blockly
@@ -117,6 +143,57 @@ namespace pxt.blocks {
         nb = nb.replace(/\s*\|\s*/g, '|');
 
         return nb;
+    }
+
+    /** Resolves the enum sources shared by grid-picker dropdowns and decompilation. */
+    export function getConfiguredEnumNames(param: BlockParameter, apis: pxtc.ApisInfo): string[] {
+        const names = param?.fieldEditor === "gridpicker" && param.fieldOptions?.enumNames;
+        if (typeof names !== "string") return [];
+        return names.split(",").map(name => name.trim()).filter((name, index, entries) =>
+            entries.indexOf(name) === index && apis.byQName[name]?.kind === pxtc.SymbolKind.Enum);
+    }
+
+    /** Returns the visible dropdown members in an enum's declared order. */
+    export function getEnumDropdownValues(apis: pxtc.ApisInfo, enumName: string): pxtc.SymbolInfo[] {
+        return pxt.Util.values(apis.byQName).filter(symbol => symbol.namespace === enumName && !symbol.attributes.blockHidden);
+    }
+
+    /** Returns fixed-instance field choices in the same weight order as the toolbox. */
+    export function getFixedInstanceDropdownValues(apis: pxtc.ApisInfo, qName: string): pxtc.SymbolInfo[] {
+        return pxt.Util.values(apis.byQName).filter(symbol => symbol.kind === pxtc.SymbolKind.Variable
+            && symbol.attributes.fixedInstance
+            && (symbol.retType === qName || apis.byQName[symbol.retType]?.extendsTypes?.indexOf(qName) >= 0))
+            .sort((left, right) => (right.attributes.weight || 50) - (left.attributes.weight || 50));
+    }
+
+    /**
+     * Whether a grid picker field draws its choices from fixed instances. Field options are parsed as strings,
+     * so `fixedInstances=false` has to count as off.
+     */
+    export function hasGridPickerFixedInstances(param: BlockParameter): boolean {
+        const value: unknown = param?.fieldEditor === "gridpicker" && param.fieldOptions?.fixedInstances;
+        return value === true || value === "true" || value === "1";
+    }
+
+    /** Resolves static picker choices without filtering out saved values. */
+    export function getGridPickerDropdownValues(apis: pxtc.ApisInfo, param: BlockParameter): pxtc.SymbolInfo[] | undefined {
+        if (param?.fieldEditor !== "gridpicker") return undefined;
+        const type = apis.byQName[param.type];
+        const configured = getConfiguredEnumNames(param, apis);
+        const enums = configured.length ? configured : type?.kind === pxtc.SymbolKind.Enum ? [param.type] : [];
+        if (enums.length) {
+            return enums.reduce((members, name) => members.concat(getEnumDropdownValues(apis, name)), [] as pxtc.SymbolInfo[]);
+        }
+        if (type && ((type.attributes.fixedInstances && !param.shadowBlockId) || hasGridPickerFixedInstances(param))) {
+            return getFixedInstanceDropdownValues(apis, param.type);
+        }
+        return undefined;
+    }
+
+    /** Finds the constant required by an enum's emission policy, when one exists. */
+    export function getEnumConstant(apis: pxtc.ApisInfo, enumName: string, value: string): pxtc.SymbolInfo | undefined {
+        if (!apis.byQName[enumName]?.attributes.emitAsConstant) return undefined;
+        return pxt.Util.values(apis.byQName).find(symbol => symbol.attributes?.enumIdentity === value);
     }
 
     export function compileInfo(fn: pxtc.SymbolInfo): BlockCompileInfo {
@@ -152,6 +229,7 @@ namespace pxt.blocks {
             const def = refMap[THIS_NAME] || defParameters[0];
             const defName = def.name;
             const isVar = !def.shadowBlockId || def.shadowBlockId === "variables_get";
+            const label = parameterLabel(defName, THIS_NAME);
 
             let defaultValue = fn.attributes.paramDefl[defName] || fn.attributes.paramDefl["this"];
 
@@ -171,6 +249,8 @@ namespace pxt.blocks {
                 fieldEditor: fieldEditor(defName, THIS_NAME),
                 fieldOptions: fieldOptions(defName, THIS_NAME),
                 shadowOptions: shadowOptions(defName, THIS_NAME),
+                label,
+                labelLocalizationKey: parameterLabelLocalizationKey(THIS_NAME, label),
             };
         }
 
@@ -195,6 +275,7 @@ namespace pxt.blocks {
 
                     const defName = def ? def.name : (bInfo ? bInfo.params[defIndex++] : p.name);
                     const isVarOrArray = def && (def.shadowBlockId === "variables_get" || def.shadowBlockId == "lists_create_with");
+                    const label = parameterLabel(defName, p.name);
 
                     (res.parameters as BlockParameter[]).push({
                         actualName: p.name,
@@ -207,6 +288,8 @@ namespace pxt.blocks {
                         fieldEditor: fieldEditor(defName, p.name),
                         fieldOptions: fieldOptions(defName, p.name),
                         shadowOptions: shadowOptions(defName, p.name),
+                        label,
+                        labelLocalizationKey: parameterLabelLocalizationKey(p.name, label),
                         range
                     });
                 }
@@ -237,13 +320,25 @@ namespace pxt.blocks {
         }
 
         function fieldOptions(defName: string, actualName: string) {
-            return fn.attributes.paramFieldEditorOptions &&
-                (fn.attributes.paramFieldEditorOptions[defName] || fn.attributes.paramFieldEditorOptions[actualName]);
+            const options = fn.attributes.paramFieldEditorOptions;
+            const byDefinition = options?.[defName];
+            const byActual = options?.[actualName];
+            // Options can be keyed by either name, so combine both. The block definition name wins on conflicts.
+            return byDefinition && byActual && byDefinition !== byActual ? { ...byActual, ...byDefinition } : byDefinition || byActual;
         }
 
         function shadowOptions(defName: string, actualName: string) {
             return fn.attributes.paramShadowOptions &&
                 (fn.attributes.paramShadowOptions[defName] || fn.attributes.paramShadowOptions[actualName]);
+        }
+
+        function parameterLabel(defName: string, actualName: string) {
+            const labels = fn.attributes.paramLabels;
+            return labels && (labels[actualName] !== undefined ? labels[actualName] : labels[defName]);
+        }
+
+        function parameterLabelLocalizationKey(actualName: string, label: string) {
+            return label && fn.qName ? `${fn.qName}|param|${actualName}|label` : undefined;
         }
     }
 

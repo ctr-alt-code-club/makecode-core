@@ -647,7 +647,7 @@ namespace ts.pxtc {
         }
     }
 
-    function saveSourceToUF2(uf2: UF2.BlockFile, bin: Binary) {
+    export function saveSourceToUF2(uf2: UF2.BlockFile, bin: Binary) {
         if (!bin.packedSource)
             return
         let addr = (uf2.currPtr + 0x1000) & ~0xff
@@ -737,14 +737,6 @@ ${lbl}: ${snippets.obj_header("pxt::number_vt")}
         return 4 + 4 + 1
     }
 
-    const primes = [
-        21078089, 22513679, 15655169, 18636881, 19658081, 21486649, 21919277, 20041213, 20548751,
-        16180187, 18361627, 19338023, 19772677, 16506547, 23530697, 22998697, 21225203, 19815283,
-        23679599, 19822889, 21136133, 19540043, 21837031, 18095489, 23924267, 23434627, 22582379,
-        21584111, 22615171, 23403001, 19640683, 19998031, 18460439, 20105387, 17595791, 16482043,
-        23199959, 18881641, 21578371, 22765747, 20170273, 16547639, 16434589, 21435019, 20226751,
-        19506731, 21454393, 23224541, 23431973, 23745511,
-    ]
 
     export const vtLookups = 3
     export function computeHashMultiplier(nums: number[]) {
@@ -781,7 +773,10 @@ ${lbl}: ${snippets.obj_header("pxt::number_vt")}
                     }
                 }
 
-                if (minColl == -1 || minColl > numColl) {
+                // numColl == -1 means this multiplier failed to place all
+                // members at this size; only consider multipliers that
+                // succeeded, and keep the one with the fewest collisions.
+                if (numColl >= 0 && (minColl < 0 || numColl < minColl)) {
                     minColl = numColl
                     minMult = mult
                     minArr = arr
@@ -811,9 +806,9 @@ ${lbl}: ${snippets.obj_header("pxt::number_vt")}
         PVoid methods[2 or 4];
         */
 
-        const ifaceInfo = computeHashMultiplier(info.itable.map(e => e.idx))
-        //if (info.itable.length == 0)
-        //    ifaceInfo.mult = 0
+        const ifaceInfo = info.itable.length
+            ? computeHashMultiplier(info.itable.map(e => e.idx))
+            : { mult: 0, mapping: new Uint16Array(0), size: 0 }
 
         let ptrSz = target.shortPointers ? ".short" : ".word"
         let s = `
@@ -853,6 +848,13 @@ ${info.id}_IfaceVT:
         const descSize = 8
         const zeroOffset = ifaceInfo.mapping.length * 2
 
+        // Iface table is the one consumer that can elect the wrapper-skip
+        // optimization. Procs with useExactIfaceWrapper get pointed at _iface
+        // (which `b _nochk`); everyone else gets the usual _args wrapper entry.
+        // canUseExactIfaceWrapper guarantees this is safe for the elected procs.
+        const procIfaceLabel = (p: ir.Procedure) =>
+            (p.useExactIfaceWrapper ? p.label() + "_iface" : p.vtLabel()) + "@fn"
+
         let descs = ""
         let offset = zeroOffset
         let offsets: pxt.Map<number> = {}
@@ -860,11 +862,11 @@ ${info.id}_IfaceVT:
             offsets[e.idx + ""] = offset
             const desc = !e.proc ? 0 : e.proc.isGetter() ? 1 : 2
             descs += `  .short ${e.idx}, ${desc} ; ${e.name}\n`
-            descs += `  .word ${e.proc ? e.proc.vtLabel() + "@fn" : e.info}\n`
+            descs += `  .word ${e.proc ? procIfaceLabel(e.proc) : e.info}\n`
             offset += descSize
             if (e.setProc) {
                 descs += `  .short ${e.idx}, 0 ; set ${e.name}\n`
-                descs += `  .word ${e.setProc.vtLabel()}@fn\n`
+                descs += `  .word ${procIfaceLabel(e.setProc)}\n`
                 offset += descSize
             }
         }
@@ -881,7 +883,9 @@ ${info.id}_IfaceVT:
         }
 
         // offsets are relative to the position in the array
-        s += "  .short " + U.toArray(map).map((e, i) => (offsets[e + ""] || zeroOffset) - (i * 2)).join(", ") + "\n"
+        const hashOffsets = U.toArray(map).map((e, i) => (offsets[e + ""] || zeroOffset) - (i * 2))
+        if (hashOffsets.length)
+            s += "  .short " + hashOffsets.join(", ") + "\n"
         s += descs
 
         s += "\n"
@@ -1099,16 +1103,19 @@ _stored_program: .hex ${res}
 `
     }
 
-    function packSource(meta: string, binstring: string) {
+    export function packSource(meta: string, binstring: string) {
         let metablob = Util.toUTF8(meta)
         let totallen = metablob.length + binstring.length
 
         let res = "\x41\x14\x0E\x2F\xB8\x2F\xA2\xBB"
 
+        // Binary header as specified in docs/source-embedding.md: 2-byte meta
+        // length, 4-byte text length, 2 reserved bytes, all little endian.
         res += U.uint8ArrayToString([
             metablob.length & 0xff, metablob.length >> 8,
-            binstring.length & 0xff, binstring.length >> 8,
-            0, 0, 0, 0
+            binstring.length & 0xff, (binstring.length >> 8) & 0xff,
+            (binstring.length >> 16) & 0xff, (binstring.length >> 24) & 0xff,
+            0, 0
         ])
 
         res += metablob
@@ -1283,7 +1290,7 @@ __flash_checksums:
         const opts0 = U.flatClone(opts)
         // normally, this would already have been done, but if the main variant
         // is disabled, another variant may be set up
-        hexfile.setupFor(opts.target, opts.extinfo || emptyExtInfo(), cres)
+        hexfile.setupFor(opts.target, opts.extinfo || emptyExtInfo(pxt.appTarget.compileService), cres)
         assembleAndPatch(src, bin, opts, cres)
         if (!cres.builtVariants) {
             cres.builtVariants = [];

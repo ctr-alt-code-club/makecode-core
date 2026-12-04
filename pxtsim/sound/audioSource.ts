@@ -3,10 +3,11 @@ namespace pxsim.AudioContextManager {
         static activeSources: AudioSource[] = [];
 
         static stopAll() {
-            for (const source of AudioSource.activeSources) {
+            const activeSources = AudioSource.activeSources;
+            AudioSource.activeSources = [];
+            for (const source of activeSources) {
                 source.dispose();
             }
-            AudioSource.activeSources = [];
         }
 
         protected vca: GainNode;
@@ -22,6 +23,11 @@ namespace pxsim.AudioContextManager {
             if (this.isDisposed()) return;
             this.vca.disconnect();
             this.vca = undefined;
+
+            const index = AudioSource.activeSources.indexOf(this);
+            if (index !== -1) {
+                AudioSource.activeSources.splice(index, 1);
+            }
         }
 
         isDisposed() {

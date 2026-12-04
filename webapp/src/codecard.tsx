@@ -159,23 +159,18 @@ export class CodeCardView extends data.Component<CodeCardProps, CodeCardState> {
         // they won't update dynamically when headers change.
         const header = card.projectId ? this.getData<pxt.workspace.Header>(`header:${card.projectId}`) : null;
         const name = header ? header.name : card.name;
-        const cloudMd = card.projectId ? this.getData<cloud.CloudTempMetadata>(`${cloud.HEADER_CLOUDSTATE}:${card.projectId}`) : null;
-        const cloudStatus = cloudMd?.cloudStatus();
-        const lastCloudSave = cloudStatus ? Math.min(header.cloudLastSyncTime, header.modificationTime) : card.time;
-        const cloudShowTimestamp = cloudStatus && (cloudStatus.value === "synced" || cloudStatus.value === "justSynced" || cloudStatus.value === "localEdits");
-        
         // Ctrl Alt Code: what the cloud strip at the bottom of a project tile says.
         const allHeaders = header ? this.getData<pxt.workspace.Header[]>('header:*') : null;
         const cloudTile = header && allHeaders ? cloudTileStatus(header, allHeaders) : undefined;
 
         const ariaLabel = card.ariaLabel || card.title || card.shortName || name;
-        const ariaExpanded = !card.directOpen && card.selected !== undefined ? card.selected : undefined;
+        const ariaExpanded = card.role !== "checkbox" && !card.directOpen && card.selected !== undefined ? card.selected : undefined;
 
         const style = card.style || "card"
 
         const renderButton = (content: JSX.Element) => {
             return (<div className={`ui ${style} ${color} ${card.onClick ? "link" : ''} ${className ? className : ''}`}
-                role={card.role} aria-selected={card.role === "option" ? "true" : undefined} aria-label={ariaLabel} aria-expanded={ariaExpanded} title={card.title}
+                role={card.role} aria-checked={card.role === "checkbox" ? card.selected : undefined} aria-selected={card.role === "option" ? "true" : undefined} aria-label={ariaLabel} aria-expanded={ariaExpanded} title={card.title}
                 onClick={clickHandler} tabIndex={card.onClick ? card.tabIndex || 0 : null} onKeyDown={keydownHandler}>{content}</div>)
         }
         const renderLink = (content: JSX.Element) => {
@@ -214,27 +209,14 @@ export class CodeCardView extends data.Component<CodeCardProps, CodeCardState> {
             {(card.shortName || name || descriptions) ?
                 <div className={`content ${this.props.tallCard? "tall" : ""}`}>
                     {card.shortName || name ? <div className="header">{card.shortName || name}
-                            <div className="tags">{card.tags?.join(" ")}</div>
+                            <div className="tags">{card.tags?.map(tag => pxt.Util.rlf(tag)).join(" ")}</div>
                         </div> : null}
                     {descriptions && descriptions.map((element, index) => {
                         return <div key={`line${index}`} className={`description tall ${card.icon || card.iconContent || card.imageUrl ? "" : "long"}`}>{renderMd(element)}</div>
                     })
                     }
                 </div> : undefined}
-            {card.time ? <div className="meta">
-                {card.tutorialLength ? <span className={`ui tutorial-progress ${tutorialDone ? "green" : "not-finished"} left floated label`}><i className={`${tutorialDone ? "trophy" : "circle"} icon`}></i>&nbsp;{lf("{0}/{1}", (card.tutorialStep || 0) + 1, card.tutorialLength)}</span> : undefined}
-                {!cloudStatus && card.time && <span key="date" className="date">{pxt.Util.timeSince(card.time)}</span>}
-                {cloudStatus && cloudShowTimestamp &&
-                    <span key="date" className={`date ${card.tutorialLength ? "small-screen hide" : ""}`}>{pxt.Util.timeSince(lastCloudSave)}{cloudStatus.indicator}</span>
-                }
-                {cloudStatus && !cloudShowTimestamp &&
-                    <span key="date" className="date">{cloudStatus.indicator}</span>
-                }
-                {cloudStatus &&
-                    // TODO: alternate icons depending on state
-                    <i className="ui large right floated icon cloud"></i>
-                }
-            </div> : undefined}
+            {card.time ? <ScriptMetadataView tutorialLength={card.tutorialLength} tutorialStep={card.tutorialStep} projectId={card.projectId} time={card.time} /> : undefined}
             {card.extracontent || card.learnMoreUrl || card.buyUrl || card.feedbackUrl ?
                 <div className="ui extra content mobile hide">
                     {card.extracontent}
@@ -263,5 +245,49 @@ export class CodeCardView extends data.Component<CodeCardProps, CodeCardState> {
         } else {
             return (renderButton(cardContent))
         }
+    }
+}
+
+interface ScriptMetadataProps {
+    tutorialLength?: number;
+    tutorialStep?: number;
+    projectId?: string;
+    time?: number;
+}
+
+export class ScriptMetadataView extends data.Component<ScriptMetadataProps, {}> {
+    renderCore() {
+        const { tutorialLength, tutorialStep, projectId, time } = this.props;
+
+        const tutorialDone = tutorialLength === tutorialStep + 1;
+
+        // these header-derived properties must be taken from the virtual API system, not the props. Otherwise
+        // they won't update dynamically when headers change.
+        const header = projectId ? this.getData<pxt.workspace.Header>(`header:${projectId}`) : null;
+        const cloudMd = projectId ? this.getData<cloud.CloudTempMetadata>(`${cloud.HEADER_CLOUDSTATE}:${projectId}`) : null;
+        const cloudStatus = cloudMd?.cloudStatus();
+        const lastCloudSave = cloudStatus ? Math.min(header.cloudLastSyncTime, header.modificationTime) : time;
+        const cloudShowTimestamp = cloudStatus && (cloudStatus.value === "synced" || cloudStatus.value === "justSynced" || cloudStatus.value === "localEdits");
+
+        return (
+            <div className="meta">
+                {tutorialLength ?
+                    <span className={`ui tutorial-progress ${tutorialDone ? "green" : "not-finished"} left floated label`}>
+                        <i className={`${tutorialDone ? "trophy" : "circle"} icon`}></i>&nbsp;{lf("{0}/{1}", (tutorialStep || 0) + 1, tutorialLength)}
+                    </span>
+                : undefined}
+                {!cloudStatus && time && <span className="date">{pxt.Util.timeSince(time)}</span>}
+                {cloudStatus && cloudShowTimestamp &&
+                    <span className={`date ${tutorialLength ? "small-screen hide" : ""}`}>{pxt.Util.timeSince(lastCloudSave)}{cloudStatus.indicator}</span>
+                }
+                {cloudStatus && !cloudShowTimestamp &&
+                    <span className="date">{cloudStatus.indicator}</span>
+                }
+                {cloudStatus &&
+                    // TODO: alternate icons depending on state
+                    <i className="ui large right floated icon cloud"></i>
+                }
+            </div>
+        );
     }
 }

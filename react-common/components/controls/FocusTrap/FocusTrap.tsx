@@ -1,5 +1,5 @@
 import * as React from "react";
-import { classList, nodeListToArray, findNextFocusableElement, focusLastActive, ContainerProps } from "../../util";
+import { classList, nodeListToArray, findNextFocusableElement, focusLastActive, ContainerProps, getFocusableDescendants, getTabbableDescendants } from "../../util";
 import { addRegion, FocusTrapProvider, removeRegion, useFocusTrapDispatch, useFocusTrapState } from "./context";
 import { useId } from "../../../hooks/useId";
 
@@ -14,6 +14,7 @@ export interface FocusTrapProps extends ContainerProps {
     focusFirstItem?: boolean;
     tagName?: keyof JSX.IntrinsicElements;
     ariaLabelledby?: string;
+    ariaModal?: boolean;
 }
 
 export const FocusTrap = (props: FocusTrapProps) => {
@@ -40,7 +41,8 @@ const FocusTrapInner = (props: FocusTrapProps) => {
         role,
         ariaLabelledby,
         ariaLabel,
-        ariaHidden
+        ariaHidden,
+        ariaModal
     } = props;
 
     const containerRef = React.useRef<HTMLDivElement | null>(null);
@@ -59,10 +61,7 @@ const FocusTrapInner = (props: FocusTrapProps) => {
     }, [])
 
     const getElements = React.useCallback(() => {
-        let all = nodeListToArray(
-            includeOutsideTabOrder ? containerRef.current?.querySelectorAll(`[tabindex]`) :
-            containerRef.current?.querySelectorAll(`[tabindex]:not([tabindex="-1"])`)
-        );
+        let all = includeOutsideTabOrder ? getFocusableDescendants(containerRef.current!) : getTabbableDescendants(containerRef.current!);
 
         if (regions.length) {
             const regionElements: pxt.Map<Element> = {};
@@ -225,6 +224,7 @@ const FocusTrapInner = (props: FocusTrapProps) => {
             "aria-labelledby": ariaLabelledby,
             "aria-label": ariaLabel,
             "aria-hidden": ariaHidden,
+            "aria-modal": ariaModal,
         },
         children
 

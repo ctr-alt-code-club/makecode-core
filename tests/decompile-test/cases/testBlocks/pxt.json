@@ -16,8 +16,10 @@
         "globals.ts",
         "spritekind.ts",
         "decompilerShadowAlias.ts",
+        "gridPickerShadow.ts",
         "blockAliasFor.ts",
-        "forceStatement.ts"
+        "forceStatement.ts",
+        "robot.ts"
     ],
     "public": true,
     "dependencies": {},

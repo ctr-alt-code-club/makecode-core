@@ -25,6 +25,20 @@ namespace ts.pxtc {
         "numops::lsrs": "_numops_lsrs",
         "pxt::toInt": "_numops_toInt",
         "pxt::fromInt": "_numops_fromInt",
+        "pxt::switch_eq": "_pxt_switch_eq",
+    }
+
+    // Boolean conversion fast paths, kept out of inlineArithmetic so the
+    // `noBoolLower` flag can drop the group (redirects and helper bodies alike).
+    const inlineBoolOps: pxt.Map<string> = {
+        "pxt::fromBool": "_pxt_fromBool",
+        "numops::toBool": "_numops_toBool",
+        "numops::toBoolDecr": "_numops_toBoolDecr",
+        "Boolean_::bang": "_pxt_boolean_bang",
+    }
+
+    function boolLowerEnabled() {
+        return !target.switches.noBoolLower
     }
 
     // snippets for ARM Thumb assembly
@@ -134,6 +148,8 @@ ${lbl}:`
         }
         call_lbl(lbl: string, saveStack?: boolean, stackAlign?: number) {
             let o = U.lookup(inlineArithmetic, lbl)
+            if (!o && boolLowerEnabled())
+                o = U.lookup(inlineBoolOps, lbl)
             if (o) {
                 lbl = o
                 saveStack = false
@@ -325,6 +341,100 @@ _numops_fromInt:
     ${this.callCPPPush("pxt::fromInt")}
 `
 
+            // skipped under `noBoolLower` flag: unreferenced helper text still costs image space
+            if (boolLowerEnabled())
+                r += `
+; Tag a raw 0/1 truth value into a boolean object (taggedTrue/taggedFalse).
+; Inverse of the toBool fast paths below; matches C++ pxt::fromBool.
+_pxt_fromBool:
+    @scope _pxt_fromBool
+    cmp r0, #0
+    beq .false
+.true:
+    movs r0, #${taggedTrue}
+    blx lr
+.false:
+    movs r0, #${taggedFalse}
+    blx lr
+
+; Logical NOT of a raw 0/1 truth value -> raw 0/1 (matches C++ bool bang(bool)).
+; Callers pass an already-tested condition, so this is raw-in / raw-out; value
+; context (x = !y) wraps the result with fromBool to re-tag it.
+_pxt_boolean_bang:
+    @scope _pxt_boolean_bang
+    cmp r0, #0
+    beq .true
+.false:
+    movs r0, #0
+    blx lr
+.true:
+    movs r0, #1
+    blx lr
+
+; Fast-path truthiness test: tagged value in r0 -> raw 0/1 in r0.
+; Value encodings (see taggedSpecialValue in emitter.ts): tagged int = (n<<1)|1
+; (low bit set); special tags = (n<<2)|2 with undefined=0, null, false, NaN,
+; true; heap objects have low 2 bits 00.
+; Only non-pointer values are decided inline here; any heap object is handed to
+; the C++ helper at .boxed (which also handles boxed numbers/strings like 0.0
+; and ""). INVARIANT: the falsy set below must match C++ numops::toBool exactly
+; -- if a new falsy tagged value is ever added, it must be added here too, or it
+; will fall through to .true.
+_numops_toBool:
+    @scope _numops_toBool
+    cmp r0, #0          ; undefined (0)            -> false
+    beq .false
+    cmp r0, #1          ; integer 0 ((0<<1)|1)     -> false
+    beq .false
+    lsls r1, r0, #31    ; odd => nonzero tagged int -> true
+    bne .true
+    cmp r0, #${taggedNull}   ; null  -> false
+    beq .false
+    cmp r0, #${taggedFalse}  ; false -> false
+    beq .false
+    cmp r0, #${taggedNaN}    ; NaN   -> false
+    beq .false
+    lsls r1, r0, #30    ; low 2 bits 00 => heap object -> defer to C++
+    beq .boxed
+.true:                  ; remaining specials (e.g. true) are truthy
+    movs r0, #1
+    blx lr
+.false:
+    movs r0, #0
+    blx lr
+.boxed:
+    ${this.callCPPPush("numops::toBool")}
+
+; Same truthiness classification as _numops_toBool (see comments above), but
+; this variant also consumes (ref-decrements) its argument. Only heap objects
+; are ref-counted, and those go through the C++ fallback which does the decr;
+; the inline non-pointer paths carry no refcount, so they need none.
+_numops_toBoolDecr:
+    @scope _numops_toBoolDecr
+    cmp r0, #0          ; undefined (0)            -> false
+    beq .false
+    cmp r0, #1          ; integer 0 ((0<<1)|1)     -> false
+    beq .false
+    lsls r1, r0, #31    ; odd => nonzero tagged int -> true
+    bne .true
+    cmp r0, #${taggedNull}   ; null  -> false
+    beq .false
+    cmp r0, #${taggedFalse}  ; false -> false
+    beq .false
+    cmp r0, #${taggedNaN}    ; NaN   -> false
+    beq .false
+    lsls r1, r0, #30    ; low 2 bits 00 => heap object -> defer to C++
+    beq .boxed
+.true:
+    movs r0, #1
+    blx lr
+.false:
+    movs r0, #0
+    blx lr
+.boxed:
+    ${this.callCPPPush("numops::toBoolDecr")}
+`
+
 
             for (let op of Object.keys(thumbCmpMap)) {
                 op = op.replace(/.*::/, "")
@@ -349,11 +459,76 @@ _cmp_${op}:
                 // the cmp isn't really needed, given how toBoolDecr() is compiled,
                 // but better not rely on it
                 // Also, cmp isn't needed when ref-counting (it ends with movs r0, r4)
+                const toBoolDecr = boolLowerEnabled() ? "_numops_toBoolDecr" : "numops::toBoolDecr"
                 r += boxedOp(`
                         bl numops::${op}
-                        bl numops::toBoolDecr
+                        bl ${toBoolDecr}
                         cmp r0, #0`)
             }
+
+            // switch(x){case k:} compiles to equality tests via pxt::switch_eq.
+            // Fast-path the common case of two tagged ints; defer anything boxed
+            // (low bit clear) to the C++ helper.
+            r += `
+.section code
+.object _pxt_helper_switch_eq
+_pxt_switch_eq:
+    @scope _pxt_switch_eq
+    lsls r2, r0, #31    ; arg0 a tagged int? (low bit set)
+    beq .boxed
+    lsls r2, r1, #31    ; arg1 a tagged int?
+    beq .boxed
+    cmp r0, r1          ; tagged ints compare equal iff identical
+    beq .true
+.false:
+    movs r0, #0
+    bx lr
+.true:
+    movs r0, #1
+    bx lr
+`
+            r += boxedOp(`bl pxt::switch_eq`)
+
+            // Array .length on a known RefCollection: read the length field and
+            // tag it inline, skipping the call into C++ Array_::length + fromInt.
+            // Anything that isn't a plain RefCollection pointer defers to C++.
+            //
+            // This depends on the C++ runtime object layout (pxt-common-packages
+            // pxtbase.h). If those structs are reordered, update the offsets here:
+            //   * object[0]   = RefObject.vtable      (RefObject: vtable is field 0)
+            //   * vtable[8]   = VTable.classNo (u16)  (struct VTable, non-VM build:
+            //                   numbytes@0, objectType/magic@2-3, ifaceTable@4-7,
+            //                   classNo@8) -- same layout this compiler emits in
+            //                   vtableToAsm(), so read and write stay in sync
+            //   * object[8]   = RefCollection.head.length  (RefCollection : RefObject
+            //                   {vtable@0} + Segment head@4; Segment {data@0, length@4})
+            // The length is read with ldrh; ramint_t may be u16 or u32 (pxtbase.h
+            // #if), but little-endian makes the low halfword correct for any array
+            // that fits in device RAM (< 65536 elements). The classNo guard ensures
+            // only genuine RefCollections take this path.
+            r += `
+.section code
+.object _pxt_helper_array_length_tagged
+_pxt_array_length_tagged:
+    @scope _pxt_array_length_tagged
+    lsls r1, r0, #30    ; pointer? (low 2 bits 00)
+    bne .boxed
+    cmp r0, #0          ; non-null?
+    beq .boxed
+    ldr r2, [r0, #0]    ; load vtable
+    ldrh r2, [r2, #8]   ; vtable class id
+    cmp r2, #${pxt.BuiltInType.RefCollection}
+    bne .boxed
+    ldrh r0, [r0, #8]   ; length field
+    lsls r0, r0, #1     ; tag as int: (n<<1)|1
+    adds r0, r0, #1
+    bx lr
+.boxed:
+    ${this.pushLR()}
+    ${this.callCPP("Array_::length")}
+    bl _numops_fromInt
+    ${this.popPC()}
+`
 
             return r
         }
