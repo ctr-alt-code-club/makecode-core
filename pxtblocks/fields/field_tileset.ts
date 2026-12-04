@@ -17,6 +17,7 @@ export type TilesetDropdownOption = [ImageJSON, string, pxt.Tile];
 const PREVIEW_SIDE_LENGTH = 32;
 
 export class FieldTileset extends FieldImages implements FieldCustom {
+    public readonly isBackpackAsset = true;
     // private member of FieldDropdown
     protected selectedOption_: TilesetDropdownOption;
 
@@ -289,6 +290,12 @@ export class FieldTileset extends FieldImages implements FieldCustom {
     }
 
     protected updateAssetListener() {
+        if (!this.assetChangeListener) {
+            this.assetChangeListener = () => {
+                this.doValueUpdate_(this.getValue());
+                this.forceRerender();
+            };
+        }
         const project = pxt.react.getTilemapProject();
         project.removeChangeListener(pxt.AssetType.Tile, this.assetChangeListener);
         if (this.selectedOption_) {
@@ -296,10 +303,7 @@ export class FieldTileset extends FieldImages implements FieldCustom {
         }
     }
 
-    protected assetChangeListener = () => {
-       this.doValueUpdate_(this.getValue());
-       this.forceRerender();
-    }
+    protected assetChangeListener: () => void;
 
     saveState(_doFullSerialization?: boolean) {
         let asset = this.localTile || this.selectedOption_?.[2];
@@ -320,6 +324,8 @@ export class FieldTileset extends FieldImages implements FieldCustom {
         if (asset?.isProjectTile) {
             return getAssetSaveState(asset)
         }
+        // Save the gallery tile's full ID so Backpack can find its extension.
+        if (_doFullSerialization && asset) return asset.id;
         return super.saveState(_doFullSerialization);
     }
 
@@ -349,7 +355,7 @@ function constructTransparentTile(): TilesetDropdownOption {
     }, tile.id, tile];
 }
 
-function mkTransparentTileImage(sideLength: number) {
+export function mkTransparentTileImage(sideLength: number) {
     const canvas = document.createElement("canvas");
     const context = canvas.getContext("2d");
     canvas.width = sideLength;

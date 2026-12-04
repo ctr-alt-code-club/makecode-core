@@ -9,6 +9,7 @@ import { TimelineFrame } from '../TimelineFrame';
 import { Pivot, PivotOption } from '../Pivot';
 import { AlertOption } from '../Alert';
 import { createTile } from '../../../assets';
+import { AssetEditorContext } from '../../AssetEditorContext';
 
 import { CarouselNav } from "../../../../../react-common/components/controls/CarouselNav";
 import { Dropdown, DropdownItem } from '../../../../../react-common/components/controls/Dropdown';
@@ -58,7 +59,7 @@ interface Category {
     tiles: GalleryTile[];
 }
 
-const options: Category[] = [
+export const BUILTIN_CATEGORIES: Category[] = [
     {
         id: "forest",
         text: lf("Forest"),
@@ -98,6 +99,9 @@ interface UserTile {
 type RenderedTile = GalleryTile | UserTile
 
 class TilePaletteImpl extends React.Component<TilePaletteProps,{}> {
+    static contextType = AssetEditorContext;
+    declare context: React.ContextType<typeof AssetEditorContext>;
+
     protected renderedTiles: RenderedTile[];
     protected categoryTiles: RenderedTile[];
     protected categories: Category[];
@@ -126,7 +130,7 @@ class TilePaletteImpl extends React.Component<TilePaletteProps,{}> {
                 }
             }
 
-            this.categories = options.concat(Object.keys(extraCategories).map(key => extraCategories[key]));
+            this.categories = BUILTIN_CATEGORIES.concat(Object.keys(extraCategories).map(key => extraCategories[key]));
         } else {
             this.categories = [];
         }
@@ -364,7 +368,7 @@ class TilePaletteImpl extends React.Component<TilePaletteProps,{}> {
         if (!tileset.tiles[selected] || !tileset.tiles[selected].isProjectTile || selected === 0) return;
 
         const tile = tileset.tiles[selected];
-        dispatchCreateNewTile(createTile(tile.bitmap, null, tile.meta?.displayName), tileset.tiles.length, backgroundColor);
+        dispatchCreateNewTile(createTile(tile.bitmap, null, tile.meta?.displayName, this.context), tileset.tiles.length, backgroundColor);
     }
 
     protected tileDeleteAlertHandler = () => {
@@ -434,7 +438,7 @@ class TilePaletteImpl extends React.Component<TilePaletteProps,{}> {
     protected refreshGallery(props: TilePaletteProps) {
         const { gallery, tileset } = props;
         if (gallery) {
-            options.forEach(opt => {
+            BUILTIN_CATEGORIES.forEach(opt => {
                 opt.tiles = gallery.filter(t => t.tags.indexOf(opt.id) !== -1 && t.tileWidth === tileset.tileWidth);
             });
         }

@@ -244,6 +244,16 @@ export function bindEditorMessages(getEditorAsync: () => Promise<IProjectView>) 
                                 return Promise.resolve()
                                     .then(() => projectView.showThemePicker());
                             }
+                            case "showextensions": {
+                                if (!pxt.appTarget.cloud?.packages) {
+                                    throw new Error("extensions are not supported by this target");
+                                }
+                                if (!projectView.state.header) {
+                                    throw new Error("no project loaded");
+                                }
+                                return Promise.resolve()
+                                    .then(() => projectView.showPackageDialog());
+                            }
                             case "togglehighcontrast": {
                                 return Promise.resolve()
                                     .then(() => projectView.toggleHighContrast());
@@ -253,13 +263,20 @@ export function bindEditorMessages(getEditorAsync: () => Promise<IProjectView>) 
                                 return Promise.resolve()
                                     .then(() => projectView.setHighContrast(hcmsg.on));
                             }
+                            case "setsimulatortheme": {
+                                const themeMsg = data as pxt.editor.EditorMessageSetSimulatorThemeRequest;
+                                return projectView.setSimulatorThemePreference(themeMsg.preference, themeMsg.savePreference);
+                            }
                             case "togglegreenscreen": {
                                 return Promise.resolve()
                                     .then(() => projectView.toggleGreenScreen());
                             }
                             case "togglekeyboardcontrols": {
-                                return Promise.resolve()
-                                    .then(() => projectView.toggleAccessibleBlocks("editormessage"));
+                                // Keyboard controls are always on; message kept for API compatibility.
+                                return Promise.resolve();
+                            }
+                            case "togglescreenreadermode": {
+                                return projectView.toggleScreenReaderModeAsync("settings");
                             }
                             case "print": {
                                 return Promise.resolve()
@@ -275,7 +292,8 @@ export function bindEditorMessages(getEditorAsync: () => Promise<IProjectView>) 
                                             versions: pxt.appTarget.versions,
                                             locale: ts.pxtc.Util.userLanguage(),
                                             availableLocales: pxt.appTarget.appTheme.availableLocales,
-                                            keyboardControls: projectView.isAccessibleBlocks()
+                                            keyboardControls: true,
+                                            screenReaderMode: projectView.isScreenReaderModeEnabled()
                                         } as pxt.editor.InfoMessage;
                                     });
                             }

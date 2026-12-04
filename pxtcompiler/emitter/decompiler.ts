@@ -105,6 +105,9 @@ namespace ts.pxtc.decompiler {
     const stringType = "text";
     const booleanType = "logic_boolean";
 
+    const colorPickerNumber = "makecode_color_picker_number";
+    const colorPickerString = "makecode_color_picker_string";
+
     const ops: pxt.Map<{ type: string; op?: string; leftName?: string; rightName?: string }> = {
         "+": { type: "math_arithmetic", op: "ADD" },
         "-": { type: "math_arithmetic", op: "MINUS" },
@@ -683,6 +686,13 @@ ${output}</xml>`;
         }
 
         function mkValue(name: string, value: ExpressionNode | TextNode, shadowType?: string, shadowMutation?: pxt.Map<string>): ValueNode {
+            const contributor = blocksInfo.blocksById[shadowType];
+            const builtinBlockId = contributor?.attributes.builtinBlockId;
+            // Keep the contributor ID so a fallback shadow can be rebuilt with its configured defaults.
+            if (builtinBlockId === "makecode_color_picker" && value.kind === "expr" && value.type === builtinBlockId) {
+                value.mutation = value.mutation || {};
+                if (contributor?.attributes.color) value.mutation.color = contributor.attributes.color;
+            }
             if ((!shadowType || shadowType === numberType) && shadowMutation && shadowMutation['min'] && shadowMutation['max']) {
                 // Convert a number to a number with a slider (math_number_minmax) if min and max shadow options are defined
                 shadowType = minmaxNumberType;
@@ -779,7 +789,7 @@ ${output}</xml>`;
         function emitValueNode(n: ValueNode) {
             write(`<value name="${n.name}">`)
 
-            if (shouldEmitShadowOnly(n)) {
+            if (shouldEmitShadowOnly(n, blocksInfo)) {
                 emitOutputNode(n.value, true);
             }
             else {
@@ -789,6 +799,7 @@ ${output}</xml>`;
                         case numberType:
                         case integerNumberType:
                         case wholeNumberType:
+                        case colorPickerNumber:
                             write(`<shadow type="${n.shadowType}"><field name="NUM">0</field></shadow>`)
                             break;
                         case minmaxNumberType:
@@ -802,7 +813,8 @@ ${output}</xml>`;
                             write(`<shadow type="${booleanType}"><field name="BOOL">TRUE</field></shadow>`)
                             break;
                         case stringType:
-                            write(`<shadow type="${stringType}"><field name="TEXT"></field></shadow>`)
+                        case colorPickerString:
+                            write(`<shadow type="${n.shadowType}"><field name="TEXT"></field></shadow>`)
                             break;
                         default:
                             write(`<shadow type="${n.shadowType}"/>`)
@@ -1608,6 +1620,8 @@ ${output}</xml>`;
         }
 
         function getImageLiteralStatement(node: ts.CallExpression, info: pxtc.CallInfo) {
+            const chars = ".#23456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
             let arg = node.arguments[0];
             if (arg.kind != SK.StringLiteral && arg.kind != SK.NoSubstitutionTemplateLiteral) {
                 error(node)
@@ -1619,23 +1633,45 @@ ${output}</xml>`;
             res.fields = [];
 
             const leds = ((arg as ts.StringLiteral).text || '').replace(/\s+/g, '');
-            const nc = (attributes.imageLiteralColumns || 5) * (attributes.imageLiteral || attributes.gridLiteral);
+            const nc = (attributes.imageLiteralColumns || 5) * gridLiteralValue(attributes);
             const nr = attributes.imageLiteralRows || 5;
             const nleds = nc * nr;
             if (nleds != leds.length) {
                 error(node, Util.lf("Invalid image pattern ({0} expected vs {1} actual)", nleds, leds.length));
                 return undefined;
             }
+            const isColor = attributes.colorGridLiteral;
             let ledString = '';
             for (let r = 0; r < nr; ++r) {
                 for (let c = 0; c < nc; ++c) {
-                    ledString += /[#*1]/.test(leds[r * nc + c]) ? '#' : '.';
+                    if (isColor) {
+                        ledString += chars.charAt(parseCharacter(leds[r * nc + c]));
+                    }
+                    else {
+                        ledString += /[#*1]/.test(leds[r * nc + c]) ? '#' : '.';
+                    }
                 }
                 ledString += '\n';
             }
             res.fields.push(getField(`LEDS`, `\`${ledString}\``));
 
             return res;
+        }
+
+        function parseCharacter(c: string): number {
+            const chars = ".#23456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+            switch (c) {
+                case "#":
+                case "*":
+                case "1":
+                    return 1;
+                case ".":
+                case "_":
+                case "0":
+                    return 0;
+                default:
+                    return Math.max(0, chars.indexOf(c.toUpperCase()));
+            }
         }
 
         function getBinaryExpressionStatement(n: ts.BinaryExpression): StatementNode {
@@ -1972,6 +2008,29 @@ ${output}</xml>`;
                 r.fields = [getField("OP", "POWER")];
                 return r;
             }
+            else if (isColorPickerFunction(info)) {
+                const r = mkExpr("makecode_color_picker", node);
+
+                if (info.qName === "colorHelpers.hex") {
+                    r.inputs = [
+                        mkValue("HEX_INPUT", getOutputBlock(node.arguments[0]), colorPickerString)
+                    ]
+                }
+                else {
+                    r.inputs = node.arguments.map((arg, index) =>
+                        mkValue("INPUT" + index, getOutputBlock(arg), colorPickerNumber)
+                    )
+                }
+
+                r.fields = [getField("FORMAT", info.qName.substring(info.qName.lastIndexOf(".") + 1))];
+
+                const blockDef = blocksInfo.blocks.find(b => b.attributes.builtinBlockId === "makecode_color_picker");
+                if (blockDef && blockDef.attributes.color) {
+                    r.mutation = { color: blockDef.attributes.color };
+                }
+
+                return r;
+            }
             else if (pxt.Util.startsWith(info.qName, "Math.")) {
                 const op = info.qName.substring(5);
                 if (isSupportedMathFunction(op)) {
@@ -2061,7 +2120,7 @@ ${output}</xml>`;
                 attributes.blockId = builtin.blockId;
             }
 
-            if (attributes.imageLiteral || attributes.gridLiteral) {
+            if (gridLiteralValue(attributes)) {
                 return getImageLiteralStatement(node, info);
             }
 
@@ -2096,13 +2155,14 @@ ${output}</xml>`;
                 let shadowMutation: pxt.Map<string>;
                 const param = arg.param;
                 const paramInfo = arg.info;
+                const isEnum = paramInfo?.isEnum || pxt.blocks.getConfiguredEnumNames(param, blocksInfo.apis).length > 0;
 
                 const paramComp = comp.parameters[comp.thisParameter ? i - 1 : i];
                 const paramRange = paramComp && paramComp.range;
                 if (paramRange) {
-                    const min = paramRange['min'];
-                    const max = paramRange['max'];
-                    shadowMutation = { 'min': min.toString(), 'max': max.toString() };
+                    const min = paramRange["min"];
+                    const max = paramRange["max"];
+                    shadowMutation = { "min": min.toString(), "max": max.toString(), "label": paramComp.actualName.charAt(0).toUpperCase() + paramComp.actualName.slice(1) };
                 }
 
                 if (i === 0 && attributes.defaultInstance) {
@@ -2135,18 +2195,24 @@ ${output}</xml>`;
                     // inner enum value as a field and not the shim block as a value
                     const shimCall: pxtc.CallInfo = pxtc.pxtInfo(e).callInfo;
                     const shimAttrs: CommentAttrs = shimCall && attrs(shimCall);
-                    if (shimAttrs && shimAttrs.shim === "TD_ID" && paramInfo.isEnum) {
+                    if (shimAttrs && shimAttrs.shim === "TD_ID" && isEnum) {
                         e = unwrapNode(shimCall.args[0]) as ts.Expression;
                     }
                 }
 
-                if (param && paramInfo && paramInfo.isEnum && e.kind === SK.Identifier) {
+                if (param && isEnum && e.kind === SK.Identifier) {
                     addField(getField(U.htmlEscape(param.definitionName), pxtInfo(e).commentAttrs.enumIdentity));
                     return;
                 }
 
                 if (param && param.fieldOptions && param.fieldOptions[DecompileParamKeys.DecompileArgumentAsString]) {
                     addField(getField(U.htmlEscape(param.definitionName), Util.htmlEscape(e.getText())));
+                    return;
+                }
+
+                const pickerShadow = getEnumGridPickerShadow(e, shadowBlockInfo);
+                if (pickerShadow) {
+                    addInput(mkValue(U.htmlEscape(param.definitionName), pickerShadow, param.shadowBlockId, shadowMutation));
                     return;
                 }
 
@@ -2231,7 +2297,7 @@ ${output}</xml>`;
                         if (shadowBlockInfo && shadowBlockInfo.attributes.shim === "TD_ID") {
                             addInput(mkValue(aName, getPropertyAccessExpression(e as PropertyAccessExpression, false, param.shadowBlockId), param.shadowBlockId, shadowMutation));
                         }
-                        else if (paramInfo && paramInfo.isEnum || callInfo && (argAttrs.fixedInstance || argAttrs.blockIdentity === info.qName)) {
+                        else if (isEnum || callInfo && (argAttrs.fixedInstance || argAttrs.blockIdentity === info.qName)) {
                             addField(getField(aName, (getPropertyAccessExpression(e as PropertyAccessExpression, true) as TextNode).value))
                         }
                         else {
@@ -2305,7 +2371,7 @@ ${output}</xml>`;
                         if (!arg.param.isOptional) {
                             nonOptional++;
                         }
-                        else if (input && !shouldEmitShadowOnly(input)) {
+                        else if (input && !shouldEmitShadowOnly(input, blocksInfo)) {
                             expandCount = Math.max(arg.param.definitionIndex - nonOptional + 1, expandCount)
                         }
                     }
@@ -2319,6 +2385,37 @@ ${output}</xml>`;
             }
 
             return r;
+        }
+
+        function getEnumGridPickerShadow(value: Expression, shadow: SymbolInfo | undefined): ExpressionNode | undefined {
+            if (shadow?.attributes.shim !== "TD_ID") return undefined;
+            const field = fieldBlockInfo(shadow.attributes.blockId);
+            if (field?.fieldEditor !== "gridpicker") return undefined;
+
+            let memberName: string | undefined;
+            if (value.kind === SK.Identifier) {
+                memberName = pxtInfo(value).commentAttrs?.enumIdentity;
+            }
+            else if (value.kind === SK.PropertyAccessExpression) {
+                const info = pxtInfo(value).callInfo;
+                if (info) {
+                    memberName = info.decl?.kind === SK.EnumMember ? info.qName : attrs(info).enumIdentity;
+                }
+            }
+            if (!memberName) return undefined;
+
+            const apis = blocksInfo.apis;
+            const member = apis.byQName[memberName];
+            if (member?.kind !== SymbolKind.EnumMember || member.attributes.blockHidden) return undefined;
+            const enums = pxt.blocks.getConfiguredEnumNames(field, apis);
+            if (enums.length ? enums.indexOf(member.namespace) < 0 : member.namespace !== field.type) return undefined;
+
+            // An out-of-filter value keeps its ordinary block, rather than being forced into this picker.
+            const filter = field.fieldOptions?.filter;
+            if (typeof filter === "string" && !pxt.sprite.compileTagFilter(filter)(pxt.sprite.getSymbolTags(apis, member))) {
+                return undefined;
+            }
+            return getFieldBlock(U.htmlEscape(shadow.attributes.blockId), U.htmlEscape(field.definitionName), member.qName);
         }
 
         function fieldBlockInfo(blockId: string) {
@@ -2761,7 +2858,7 @@ ${output}</xml>`;
                 return Util.lf("Function with forceStatement cannot be used as an expression.")
             }
 
-            if (info.qName == "Math.pow") {
+            if (info.qName == "Math.pow" || isColorPickerFunction(info)) {
                 return undefined;
             }
             else if (pxt.Util.startsWith(info.qName, "Math.")) {
@@ -2803,7 +2900,7 @@ ${output}</xml>`;
             const comp = env.compInfo(info);
             const totalDecompilableArgs = comp.parameters.length + (comp.thisParameter ? 1 : 0);
 
-            if (attributes.imageLiteral || attributes.gridLiteral) {
+            if (gridLiteralValue(attributes)) {
                 // Image literals do not show up in the block string, so it won't be in comp
                 if (info.args.length - totalDecompilableArgs > 1) {
                     return Util.lf("Function call has more arguments than are supported by its block");
@@ -2815,7 +2912,7 @@ ${output}</xml>`;
                 }
                 const leds = ((arg as ts.StringLiteral).text || '').replace(/\s+/g, '');
                 const nr = attributes.imageLiteralRows || 5;
-                const nc = (attributes.imageLiteralColumns || 5) * (attributes.imageLiteral || attributes.gridLiteral);
+                const nc = (attributes.imageLiteralColumns || 5) * gridLiteralValue(attributes);
                 const nleds = nc * nr;
                 if (nc * nr != leds.length) {
                     return Util.lf("Invalid image pattern ({0} expected vs {1} actual)", nleds, leds.length);
@@ -2856,7 +2953,9 @@ ${output}</xml>`;
 
             if (api) {
                 const ns = env.blocks.apis.byQName[api.namespace];
-                if (ns && ns.attributes.fixedInstances && !ns.attributes.decompileIndirectFixedInstances && info.args.length) {
+                // A grid picker receiver is always a dropdown, so it can't hold an indirect reference either.
+                const pickerReceiver = !!comp.thisParameter && !!pxt.blocks.getGridPickerDropdownValues(env.blocks.apis, comp.thisParameter);
+                if ((ns?.attributes.fixedInstances && !ns.attributes.decompileIndirectFixedInstances || pickerReceiver) && info.args.length) {
                     const callInfo: pxtc.CallInfo = pxtc.pxtInfo(info.args[0]).callInfo;
                     if (!callInfo || !env.attrs(callInfo).fixedInstance) {
                         return Util.lf("Fixed instance APIs can only be called directly from the fixed instance");
@@ -2925,8 +3024,9 @@ ${output}</xml>`;
                 const e = unwrapNode(arg.value) as Expression;
                 const paramInfo = arg.info;
                 const param = arg.param;
+                const enumNames = pxt.blocks.getConfiguredEnumNames(param, env.blocks.apis);
 
-                if (paramInfo.isEnum) {
+                if (paramInfo.isEnum || enumNames.length) {
                     if (checkEnumArgument(e)) {
                         return undefined;
                     }
@@ -2942,7 +3042,8 @@ ${output}</xml>`;
                     }
                     else if (e.kind === SK.Identifier) {
                         const attributes = pxtInfo(e).commentAttrs;
-                        if (attributes && attributes.enumIdentity) return undefined;
+                        if (attributes?.enumIdentity && (!enumNames.length ||
+                            enumNames.indexOf(attributes.enumIdentity.slice(0, attributes.enumIdentity.lastIndexOf("."))) >= 0)) return undefined;
                     }
                     return Util.lf("Enum arguments may only be literal property access expressions");
                 }
@@ -3009,7 +3110,7 @@ ${output}</xml>`;
                 }
                 else if (env.blocks.apis.byQName[paramInfo.type]) {
                     const typeInfo = env.blocks.apis.byQName[paramInfo.type];
-                    if (typeInfo.attributes.fixedInstances) {
+                    if (typeInfo.attributes.fixedInstances || pxt.blocks.hasGridPickerFixedInstances(param)) {
                         if (decompileFixedInst(param)) {
                             return undefined;
                         }
@@ -3037,8 +3138,6 @@ ${output}</xml>`;
 
                 function checkEnumArgument(enumArg: ts.Node) {
                     // Enums can be under namespaces, so split up the qualified name into parts
-                    const parts = paramInfo.type.split(".");
-
                     const enumParts: string[] = [];
                     while (enumArg.kind === SK.PropertyAccessExpression) {
                         enumParts.unshift((enumArg as PropertyAccessExpression).name.text);
@@ -3051,12 +3150,10 @@ ${output}</xml>`;
 
                     enumParts.unshift((enumArg as Identifier).text);
 
-                    // Use parts.length, because enumParts also contains the enum member
-                    for (let i = 0; i < parts.length; i++) {
-                        if (parts[i] !== enumParts[i]) return false;
-                    }
-
-                    return true;
+                    return (enumNames.length ? enumNames : [paramInfo.type]).some(name => {
+                        const parts = name.split(".");
+                        return enumParts.length === parts.length + 1 && parts.every((part, index) => part === enumParts[index]);
+                    });
                 }
             }
         }
@@ -3432,7 +3529,8 @@ ${output}</xml>`;
                                 parentInfo.args.forEach((arg, i) => {
                                     if (arg === child) {
                                         const paramInfo = api.parameters[instance ? i - 1 : i];
-                                        if (paramInfo.isEnum) {
+                                        const param = pxt.blocks.compileInfo(api).parameters[instance ? i - 1 : i];
+                                        if (paramInfo?.isEnum || pxt.blocks.getConfiguredEnumNames(param, env.blocks.apis).length) {
                                             fail = false;
                                         }
                                     }
@@ -3944,7 +4042,7 @@ ${output}</xml>`;
         }
     }
 
-    function shouldEmitShadowOnly(n: ValueNode) {
+    function shouldEmitShadowOnly(n: ValueNode, blocksInfo: BlocksInfo) {
         if (n.emitShadowOnly !== undefined) {
             return n.emitShadowOnly;
         }
@@ -3952,29 +4050,57 @@ ${output}</xml>`;
         let emitShadowOnly = false;
 
         if (n.value.kind === "expr") {
+            const shadowBlockInfo = blocksInfo.blocksById[n.shadowType];
+            const normalizedShadowType = shadowBlockInfo?.attributes?.builtinBlockId || n.shadowType;
+
+            if (n.value.type !== normalizedShadowType) {
+                let shadowBlockShimType: string;
+                let shadowFieldName: string;
+
+                if (shadowBlockInfo?.attributes?.shim === "TD_ID") {
+                    const argType = shadowBlockInfo.parameters[0]?.type;
+                    const blockInfo = pxt.blocks.compileInfo(shadowBlockInfo);
+
+                    if (argType === shadowBlockInfo.retType) {
+                        shadowBlockShimType = argType;
+                        shadowFieldName = blockInfo.parameters[0].definitionName;
+                    }
+                }
+
+                if (
+                    shadowBlockShimType === "boolean" && isBooleanBlockType(n.value.type) ||
+                    shadowBlockShimType === "number" && isNumberBlockType(n.value.type) ||
+                    shadowBlockShimType === "string" && isStringBlockType(n.value.type)
+                ) {
+                    n.value.type = n.shadowType;
+                    n.value.fields[0].name = shadowFieldName;
+                    n.value.mutation = n.shadowMutation;
+                }
+            }
+
             const value = n.value as ExpressionNode;
             if (value.type === numberType && n.shadowType === minmaxNumberType) {
                 value.type = minmaxNumberType;
                 value.fields[0].name = 'SLIDER';
                 value.mutation = n.shadowMutation;
             }
-            emitShadowOnly = value.type === n.shadowType;
+            else if (value.type === numberType && n.shadowType === colorPickerNumber) {
+                value.type = colorPickerNumber;
+            }
+            else if (value.type === stringType && n.shadowType === colorPickerString) {
+                value.type = colorPickerString;
+            }
+
+            emitShadowOnly = value.type === normalizedShadowType;
             if (!emitShadowOnly) {
-                switch (value.type) {
-                    case "math_number":
-                    case "math_number_minmax":
-                    case "math_integer":
-                    case "math_whole_number":
-                    case "logic_boolean":
-                    case "text":
-                        emitShadowOnly = !n.shadowType;
-                        break;
+                if (isNumberBlockType(value.type) || isBooleanBlockType(value.type) || isStringBlockType(value.type)) {
+                    emitShadowOnly = !n.shadowType
                 }
             }
 
             if (emitShadowOnly && value.inputs) {
                 for (const input of value.inputs) {
-                    if (!shouldEmitShadowOnly(input)) {
+                    if (!shouldEmitShadowOnly(input, blocksInfo)) {
                         emitShadowOnly = false;
                         break;
                     }
@@ -3985,5 +4111,44 @@ ${output}</xml>`;
         n.emitShadowOnly = emitShadowOnly;
 
         return emitShadowOnly;
+    }
+
+    function isNumberBlockType(type: string) {
+        switch (type) {
+            case numberType:
+            case minmaxNumberType:
+            case integerNumberType:
+            case wholeNumberType:
+            case colorPickerNumber:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    function isBooleanBlockType(type: string) {
+        return type === booleanType;
+    }
+
+    function isStringBlockType(type: string) {
+        return type === stringType || type === colorPickerString;
+    }
+
+    function gridLiteralValue(attrs: CommentAttrs) {
+        return attrs.gridLiteral || attrs.imageLiteral || attrs.colorGridLiteral;
+
+    }
+
+    function isColorPickerFunction(info: DecompilerCallInfo) {
+        switch (info?.qName) {
+            case "colorHelpers.rgb":
+            case "colorHelpers.hsv":
+            case "colorHelpers.hsl":
+            case "colorHelpers.hex":
+            case "colorHelpers.cmyk":
+                return true;
+        }
+
+        return false;
     }
 }

@@ -21,6 +21,7 @@ import Cloud = pxt.Cloud;
 import Map = pxt.Map;
 
 import * as server from './server';
+import * as localrepos from './localrepos';
 import * as build from './buildengine';
 import * as commandParser from './commandparser';
 import * as hid from './hid';
@@ -41,6 +42,7 @@ pxt.docs.requireDOMSanitizer = () => {
     const sanitizeHtml = require("sanitize-html");
     const defaults = sanitizeHtml.defaults || {};
     const baseAllowedAttrs = defaults.allowedAttributes || {};
+    const allowedTags = defaults.allowedTags || [];
 
     const mergeClassAttribute = (tag: string, ...otherAttributes: string[]) => {
         const existing: string[] = baseAllowedAttrs[tag] || [];
@@ -49,11 +51,13 @@ pxt.docs.requireDOMSanitizer = () => {
 
     const options = {
         ...defaults,
+        allowedTags: [...allowedTags, "img"],
         allowedAttributes: {
             ...baseAllowedAttrs,
             code: mergeClassAttribute("code"),
             pre: mergeClassAttribute("pre"),
             div: mergeClassAttribute("div", "data-youtube", "title"),
+            img: mergeClassAttribute("img"),
         },
     };
 
@@ -274,8 +278,8 @@ class FileGithubDb implements pxt.github.IGithubDb {
         return this.loadAsync(repopath, tag, "pxt", (r, t) => this.db.loadConfigAsync(r, t));
     }
 
-    loadPackageAsync(repopath: string, tag: string): Promise<pxt.github.CachedPackage> {
-        return this.loadAsync(repopath, tag, "pkg", (r, t) => this.db.loadPackageAsync(r, t));
+    loadPackageAsync(repopath: string, tag: string, fallbackPackageFiles?: pxt.Map<string>): Promise<pxt.github.CachedPackage> {
+        return this.loadAsync(repopath, tag, "pkg", (r, t) => this.db.loadPackageAsync(r, t, fallbackPackageFiles));
     }
 
     loadTutorialMarkdown(repopath: string, tag?: string): Promise<pxt.github.CachedPackage> {
@@ -467,13 +471,38 @@ async function ciAsync(parsed?: commandParser.ParsedCommand) {
 
     lintJSONInDirectory(path.resolve("."));
     lintJSONInDirectory(path.resolve("docs"));
+    let pkg = readJson("package.json")
 
-    function npmPublishAsync() {
+    async function npmPublishAsync() {
         if (!npmPublish) return Promise.resolve();
+
+        let latest: pxt.semver.Version;
+
+        try {
+            const version = await nodeutil.npmLatestVersionAsync(pkg["name"]);
+            latest = pxt.semver.parse(version);
+        }
+        catch (e) {
+            // no latest tag
+        }
+
+        let distTag: string;
+
+        if (latest) {
+            const current = pxt.semver.parse(pkg["version"]);
+
+            if (pxt.semver.cmp(current, latest) < 0) {
+                distTag = `stable${current.major}.${current.minor}`;
+            }
+        }
+
+        if (distTag) {
+            return nodeutil.runNpmAsync("publish", "--tag", distTag);
+        }
+
         return nodeutil.runNpmAsync("publish");
     }
 
-    let pkg = readJson("package.json")
     if (pkg["name"] == "pxt-core") {
         pxt.log("pxt-core build");
 
@@ -686,10 +715,15 @@ async function bumpAsync(parsed?: commandParser.ParsedCommand) {
         }
     } catch (e) {
         console.warn(chalk.yellow("Unable to determine branch protection status."), e.message);
+        pr = true;
     }
 
     if (nopr) {
         pr = false;
+    }
+
+    if (pr && (!currBranchName || !token || !user || !owner || !repo)) {
+        U.userError("Unable to prepare a bump pull request. Check GitHub credentials and the origin URL, or explicitly use --nopr for a direct push.");
     }
 
     if (fs.existsSync(pxt.CONFIG_NAME)) {
@@ -705,7 +739,7 @@ async function bumpAsync(parsed?: commandParser.ParsedCommand) {
                 .then(() => nodeutil.runGitAsync("pull"))
                 .then(() => nodeutil.createBranchAsync(newBranchName))
                 .then(() => justBumpPkgAsync(bumpType, false)) // don't tag when creating a PR
-                .then((version) => nodeutil.gitPushAsync().then(() => version))
+                .then((version) => nodeutil.gitPushAsync(false).then(() => version))
                 .then((version) => nodeutil.createPullRequestAsync({
                     title: `[pxt-cli] bump version to ${version}`,
                     body:   "__Do not edit the PR title.__\n" +
@@ -724,8 +758,7 @@ async function bumpAsync(parsed?: commandParser.ParsedCommand) {
             return Promise.resolve()
                 .then(() => nodeutil.runGitAsync("pull"))
                 .then(() => justBumpPkgAsync(bumpType))
-                .then(() => nodeutil.runGitAsync("push", "--follow-tags"))
-                .then(() => nodeutil.runGitAsync("push"))
+                .then(() => nodeutil.runGitAsync("push", "--atomic", "--follow-tags"))
         }
     }
     else if (fs.existsSync("pxtarget.json"))
@@ -738,7 +771,7 @@ async function bumpAsync(parsed?: commandParser.ParsedCommand) {
                 .then(() => nodeutil.createBranchAsync(newBranchName))
                 .then(() => bumpPxt ? bumpPxtCoreDepAsync() : Promise.resolve())
                 .then(() => nodeutil.npmVersionBumpAsync(bumpType, false)) // don't tag when creating a PR
-                .then((version) => nodeutil.gitPushAsync().then(() => version))
+                .then((version) => nodeutil.gitPushAsync(false).then(() => version))
                 .then((version) => nodeutil.createPullRequestAsync({
                     title: `[pxt-cli] bump version to ${version}`,
                     body:   "__Do not edit the PR title.__\n" +
@@ -756,10 +789,9 @@ async function bumpAsync(parsed?: commandParser.ParsedCommand) {
             console.log("Bumping via direct push.");
             return Promise.resolve()
                 .then(() => nodeutil.runGitAsync("pull"))
-                .then(() => bumpPxt ? bumpPxtCoreDepAsync().then(() => nodeutil.runGitAsync("push")) : Promise.resolve())
+                .then(() => bumpPxt ? bumpPxtCoreDepAsync().then(() => nodeutil.runGitAsync("push", "--atomic", "--no-follow-tags")) : Promise.resolve())
                 .then(() => nodeutil.runNpmAsync("version", bumpType))
-                .then(() => nodeutil.runGitAsync("push", "--follow-tags"))
-                .then(() => nodeutil.runGitAsync("push"))
+                .then(() => nodeutil.runGitAsync("push", "--atomic", "--follow-tags"))
                 .then(() => upload ? uploadTaggedTargetAsync() : Promise.resolve())
         }
     else {
@@ -951,6 +983,9 @@ function gitUploadAsync(opts: UploadOptions, uplReqs: Map<BlobReq>) {
 }
 
 async function uploadToGitRepoAsync(opts: UploadOptions, uplReqs: Map<BlobReq>) {
+    if (process.env["PXT_SKIP_GIT_COMMIT"]) {
+        return writeFilesToPushAsync(opts, uplReqs);
+    }
     let label = opts.label
     if (!label) {
         console.log('no label; skip release upload');
@@ -1052,6 +1087,46 @@ async function uploadToGitRepoAsync(opts: UploadOptions, uplReqs: Map<BlobReq>) 
                 })
             }
         })
+}
+
+async function writeFilesToPushAsync(opts: UploadOptions, uplReqs: Map<BlobReq>) {
+    let label = opts.label
+    if (!label) {
+        console.log('no label; skip release upload');
+        return Promise.resolve();
+    }
+    let tid = pxt.appTarget.id
+    if (U.startsWith(label, tid + "/"))
+        label = label.slice(tid.length + 1)
+    if (!/^v\d/.test(label)) {
+        console.log(`label "${label}" is not a version; skipping release upload`);
+        return Promise.resolve();
+    }
+
+    const releasesDir = path.resolve("tmp/releases")
+    const outDir = path.join(releasesDir, "built");
+
+    console.log("writing release files to " + releasesDir)
+    nodeutil.mkdirP(outDir);
+
+    const info = await ciBuildInfoAsync();
+    const releaseInfo = {
+        url: info.commitUrl,
+        tag: label
+    };
+
+    // this gets read by the github actions workflow
+    fs.writeFileSync(path.join(releasesDir, "release.json"), JSON.stringify(releaseInfo, null, 2), { encoding: "utf8" });
+
+    // copy the files into the built directory. the actual push to the git repo will be
+    // handled by the github actions workflow
+    for (let u of U.values(uplReqs)) {
+        let fpath = path.join(outDir, u.filename)
+        nodeutil.mkdirP(path.dirname(fpath))
+        fs.writeFileSync(fpath, u.content, { encoding: u.encoding })
+    }
+    // make sure there's always something to commit
+    fs.writeFileSync(path.join(outDir, "stamp.txt"), new Date().toString())
 }
 
 function uploadedArtFileCdnUrl(fn: string): string {
@@ -1892,6 +1967,25 @@ function replaceStaticImagesInJsonBlob(cfg: any, staticAssetHandler: (fileLocati
     return pxt.replaceStringsInJsonBlob(cfg, /^\.?\/static\/.+\.(png|gif|jpeg|jpg|svg|mp4|ico)$/i, staticAssetHandler);
 }
 
+/**
+ * Collects grid picker catalog titles from bundled packages so they're translated as target strings.
+ * Each package also gets resource-qualified keys of its own when its strings are generated.
+ */
+function getBundledGridPickerCatalogStrings(bundledpkgs: pxt.Map<pxt.Map<string>>): pxt.Map<string> {
+    const strings: pxt.Map<string> = {};
+    for (const files of Object.values(bundledpkgs || {})) {
+        for (const file of Object.keys(files).filter(name => /\.jres$/i.test(name))) {
+            const resources = pxt.inflateJRes(JSON.parse(files[file]));
+            for (const id of Object.keys(resources)) {
+                const catalog = resources[id].gridPickerCatalog;
+                if (!catalog) continue;
+                for (const name of Object.values(pxt.getGridPickerCatalogStrings(id, catalog))) strings[name] = name;
+            }
+        }
+    }
+    return strings;
+}
+
 function saveThemeJson(cfg: pxt.TargetBundle, localDir?: boolean, packaged?: boolean) {
     cfg.appTheme.id = cfg.id
     cfg.appTheme.title = cfg.title
@@ -1917,12 +2011,29 @@ function saveThemeJson(cfg: pxt.TargetBundle, localDir?: boolean, packaged?: boo
         cfg.appTheme.htmlTemplates = readJson("built/templates.json")
     }
 
-    // extract strings from theme for target
+    nodeutil.mkdirP("built");
+    nodeutil.writeFileSync("built/theme.json", nodeutil.stringify(cfg.appTheme))
+}
+
+/**
+ * Collects every string the target needs translated, from its theme, bundled packages, docs, and
+ * targetconfig.json, and writes them to built/target-strings.json for localization.
+ */
+function saveTargetStrings(cfg: pxt.TargetBundle) {
     const theme = cfg.appTheme;
     let targetStrings: pxt.Map<string> = {};
     if (theme.title) targetStrings[theme.title] = theme.title;
     if (theme.name) targetStrings[theme.name] = theme.name;
     if (theme.description) targetStrings[theme.description] = theme.description;
+    for (const preset of cfg.simulator?.themePresets ?? []) {
+        targetStrings[`{id:simulator-theme-name}${preset.name}`] = preset.name;
+    }
+    for (const layout of cfg.simulator?.themeLayouts ?? []) {
+        targetStrings[`{id:simulator-layout-name}${layout.name}`] = layout.name;
+        for (const field of layout.colorFields ?? []) {
+            targetStrings[`{id:simulator-theme-field}${field.label}`] = field.label;
+        }
+    }
     if (theme.homeScreenHero && typeof theme.homeScreenHero != "string") {
         const heroBannerCard = theme.homeScreenHero;
         if (heroBannerCard.title) targetStrings[heroBannerCard.title] = heroBannerCard.title;
@@ -1974,6 +2085,7 @@ function saveThemeJson(cfg: pxt.TargetBundle, localDir?: boolean, packaged?: boo
                 .forEach(userConfig => targetStrings[userConfig.description] = userConfig.description);
         }
     })
+    Object.assign(targetStrings, getBundledGridPickerCatalogStrings(cfg.bundledpkgs));
 
     // extract strings from docs
     function walkDocs(docs: pxt.DocMenuEntry[]) {
@@ -1986,56 +2098,15 @@ function saveThemeJson(cfg: pxt.TargetBundle, localDir?: boolean, packaged?: boo
     walkDocs(theme.docMenu);
     if (nodeutil.fileExistsSync("targetconfig.json")) {
         const targetConfig = nodeutil.readJson("targetconfig.json") as pxt.TargetConfig;
-        if (targetConfig?.galleries) {
-            const docsRoot = nodeutil.targetDir;
-            let gcards: pxt.CodeCard[] = [];
-            let tocmd: string =
-                `# Projects
-
-`;
-            Object.keys(targetConfig.galleries).forEach(k => {
-                targetStrings[k] = k;
-                const galleryUrl = getGalleryUrl(targetConfig.galleries[k])
-                const gallerymd = nodeutil.resolveMd(docsRoot, galleryUrl);
-                const gallery = pxt.gallery.parseGalleryMardown(gallerymd);
-                const gurl = `/${galleryUrl.replace(/^\//, '')}`;
-                tocmd +=
-                    `* [${k}](${gurl})
-`;
-                const gcard: pxt.CodeCard = {
-                    name: k,
-                    url: gurl
-                };
-                gcards.push(gcard)
-                gallery.forEach(cards => cards.cards
-                    .forEach(card => {
-                        if (card.imageUrl && !gcard.imageUrl)
-                            gcard.imageUrl = card.imageUrl;
-                        if (card.largeImageUrl && !gcard.largeImageUrl)
-                            gcard.largeImageUrl = card.largeImageUrl;
-                        if (card.videoUrl && !gcard.videoUrl)
-                            gcard.videoUrl = card.videoUrl;
-                        const url = card.url || card.learnMoreUrl || card.buyUrl || (card.youTubeId && `https://youtu.be/${card.youTubeId}`);
-                        tocmd += `  * [${card.name || card.title}](${url})
-`;
-                        if (card.tags)
-                            card.tags.forEach(tag => targetStrings[tag] = tag);
-                    }))
-            });
-
-            nodeutil.writeFileSync(path.join(docsRoot, "docs/projects/SUMMARY.md"), tocmd, { encoding: "utf8" });
-            nodeutil.writeFileSync(path.join(docsRoot, "docs/projects.md"),
-                `# Projects
-
-\`\`\`codecard
-${JSON.stringify(gcards, null, 4)}
-\`\`\`
-
-## See Also
-
-${gcards.map(gcard => `[${gcard.name}](${gcard.url})`).join(',\n')}
-
-`, { encoding: "utf8" });
+        for (const galleryName of Object.keys(targetConfig?.galleries || {})) {
+            targetStrings[galleryName] = galleryName;
+            const gallerymd = nodeutil.resolveMd(nodeutil.targetDir, getGalleryUrl(targetConfig.galleries[galleryName]));
+            for (const cards of pxt.gallery.parseGalleryMardown(gallerymd)) {
+                for (const card of cards.cards) {
+                    for (const term of (card.tags || []).concat(card.searchTerms || []))
+                        targetStrings[term] = term;
+                }
+            }
         }
         const multiplayerGames = targetConfig?.multiplayer?.games;
         for (const game of (multiplayerGames ?? [])) {
@@ -2091,11 +2162,63 @@ ${gcards.map(gcard => `[${gcard.name}](${gcard.url})`).join(',\n')}
     let targetStringsSorted: pxt.Map<string> = {};
     Object.keys(targetStrings).sort().map(k => targetStringsSorted[k] = targetStrings[k]);
 
-    // write files
     nodeutil.mkdirP("built");
-    nodeutil.writeFileSync("built/theme.json", nodeutil.stringify(cfg.appTheme))
     nodeutil.writeFileSync("built/target-strings.json", nodeutil.stringify(targetStringsSorted))
     pxt.log(`target-strings.json built`)
+}
+
+/** Writes the projects page and its table of contents from the galleries listed in targetconfig.json. */
+function saveProjectGalleryDocs() {
+    if (!nodeutil.fileExistsSync("targetconfig.json")) return;
+    const targetConfig = nodeutil.readJson("targetconfig.json") as pxt.TargetConfig;
+    if (targetConfig?.galleries) {
+        const docsRoot = nodeutil.targetDir;
+        let gcards: pxt.CodeCard[] = [];
+        let tocmd: string =
+            `# Projects
+
+`;
+        Object.keys(targetConfig.galleries).forEach(k => {
+            const galleryUrl = getGalleryUrl(targetConfig.galleries[k])
+            const gallerymd = nodeutil.resolveMd(docsRoot, galleryUrl);
+            const gallery = pxt.gallery.parseGalleryMardown(gallerymd);
+            const gurl = `/${galleryUrl.replace(/^\//, '')}`;
+            tocmd +=
+                `* [${k}](${gurl})
+`;
+            const gcard: pxt.CodeCard = {
+                name: k,
+                url: gurl
+            };
+            gcards.push(gcard)
+            gallery.forEach(cards => cards.cards
+                .forEach(card => {
+                    if (card.imageUrl && !gcard.imageUrl)
+                        gcard.imageUrl = card.imageUrl;
+                    if (card.largeImageUrl && !gcard.largeImageUrl)
+                        gcard.largeImageUrl = card.largeImageUrl;
+                    if (card.videoUrl && !gcard.videoUrl)
+                        gcard.videoUrl = card.videoUrl;
+                    const url = card.url || card.learnMoreUrl || card.buyUrl || (card.youTubeId && `https://youtu.be/${card.youTubeId}`);
+                    tocmd += `  * [${card.name || card.title}](${url})
+`;
+                }))
+        });
+
+        nodeutil.writeFileSync(path.join(docsRoot, "docs/projects/SUMMARY.md"), tocmd, { encoding: "utf8" });
+        nodeutil.writeFileSync(path.join(docsRoot, "docs/projects.md"),
+            `# Projects
+
+\`\`\`codecard
+${JSON.stringify(gcards, null, 4)}
+\`\`\`
+
+## See Also
+
+${gcards.map(gcard => `[${gcard.name}](${gcard.url})`).join(',\n')}
+
+`, { encoding: "utf8" });
+    }
 }
 
 function lessFilePaths() {
@@ -2449,6 +2572,7 @@ function updateColorThemes(cfg: pxt.TargetBundle) {
             id: themeData.id,
             name: themeData.name,
             weight: themeData.weight,
+            defaultSimulatorTheme: themeData.defaultSimulatorTheme,
             monacoBaseTheme: themeData.monacoBaseTheme,
             colors: themeData.colors
         };
@@ -2604,7 +2728,6 @@ async function buildTargetCoreAsync(options: BuildTargetOptions = {}) {
 
     await buildWebStringsAsync();
     if (!options.quick) await internalGenDocsAsync(false, true)
-    if (pxt.appTarget.cacheusedblocksdirs && !options.quick) cfg.tutorialInfo = await internalCacheUsedBlocksAsync();
 
     await forEachBundledPkgAsync(async (pkg, dirname) => {
         pxt.log(`building bundled ${dirname}`);
@@ -2741,6 +2864,11 @@ async function buildTargetCoreAsync(options: BuildTargetOptions = {}) {
         res[pxt.CONFIG_NAME] = pxt.Package.stringifyConfig(config);
     })
 
+    // reload the app target with the bundled packages before caching tutorial used blocks
+    pxt.setAppTarget(cfg)
+    pxt.reloadAppTargetVariant()
+    if (pxt.appTarget.cacheusedblocksdirs && !options.quick) cfg.tutorialInfo = await internalCacheUsedBlocksAsync();
+
     // Trim redundant API info from packages
     const coreInfo = builtInfo[corepkg];
 
@@ -2770,6 +2898,8 @@ async function buildTargetCoreAsync(options: BuildTargetOptions = {}) {
         pxt: pxtVersion()
     }
     saveThemeJson(cfg, options.localDir, options.packaged)
+    saveTargetStrings(cfg)
+    saveProjectGalleryDocs()
     fillInCompilerExtension(cfg);
 
     const webmanifest = buildWebManifest(cfg)
@@ -2993,7 +3123,7 @@ function renderDocs(builtPackaged: string, localDir: string) {
 
                     html = pxt.docs.renderMarkdown({
                         template: docsTemplate,
-                        markdown: patchedMd,
+                        markdown: pxt.docs.normalizeStaticMarkdown(patchedMd),
                         theme: pxt.appTarget.appTheme,
                         filepath: path.join("docs", pathUnderDocs),
                     });
@@ -3045,6 +3175,9 @@ export function serveAsync(parsed: commandParser.ParsedCommand) {
         saveConfig()
     }
     let localToken = globalConfig.localToken;
+    // --local-repo directories resolve against the directory serve was started from,
+    // which differs from the target root when serve moves into a target found below
+    const invocationDir = process.cwd();
     if (!fs.existsSync("pxtarget.json")) {
         //Specifically when the target is being used as a library
         let targetDepLoc = nodeutil.targetDir
@@ -3062,6 +3195,8 @@ export function serveAsync(parsed: commandParser.ParsedCommand) {
             }
         }
     }
+    const targetDir = process.cwd();
+    const localRepos = localrepos.loadLocalRepos(targetDir, (parsed.flags["localRepo"] as string[]) || [], invocationDir);
     return (justServe ? Promise.resolve() : buildAndWatchTargetAsync(includeSourceMaps, rebundle))
         .then(() => server.serveAsync({
             autoStart: !globalConfig.noAutoStart,
@@ -3075,6 +3210,7 @@ export function serveAsync(parsed: commandParser.ParsedCommand) {
             noauth: parsed.flags["noauth"] as boolean || false,
             backport: parsed.flags["backport"] as number || 0,
             https: parsed.flags["https"] as boolean || false,
+            localRepos,
         }))
 }
 
@@ -5116,6 +5252,7 @@ function buildCoreAsync(buildOpts: BuildCoreOptions): Promise<pxtc.CompileResult
                         locs: buildOpts.locs,
                         docs: buildOpts.docs,
                         pxtsnippet: pxtsnippet,
+                        jres: mainPkg.parseJRes(),
                     })
                     if (buildOpts.fileFilter) {
                         const filterRx = new RegExp(buildOpts.fileFilter, "i");
@@ -5169,7 +5306,7 @@ export async function staticpkgAsync(parsed: commandParser.ParsedCommand) {
     await rimrafAsync(builtPackaged, {});
 
     if (bump) {
-        await bumpAsync();
+        await bumpAsync(parsed);
     }
 
     if (locs) {
@@ -5812,7 +5949,9 @@ export async function buildCoreDeclarationFiles(parsed: commandParser.ParsedComm
     nodeutil.mkdirP(builtFolder);
     process.chdir(cwd);
 
-    const host = shareId ? new Host() : new SnippetHost("decl-build", { "main.ts" : "" }, { "blocksprj": "*" });
+    const blocksprjConfig = readBlocksprjConfig();
+
+    const host = shareId ? new Host() : new SnippetHost("decl-build", { "main.ts" : "" }, { ...blocksprjConfig.dependencies });
     const mainPkg = new pxt.MainPackage(host);
 
     if (shareId) {
@@ -6196,6 +6335,33 @@ function checkDocsAsync(parsed?: commandParser.ParsedCommand): Promise<void> {
     )
 }
 
+function readBlocksprjConfig(): pxt.PackageConfig {
+    const configPath = path.join("libs", pxt.BLOCKS_PROJECT_NAME, "pxt.json");
+
+    if (!nodeutil.fileExistsSync(configPath)) {
+        return undefined;
+    }
+    const config = nodeutil.readJson(configPath) as pxt.PackageConfig;
+    return config;
+}
+
+function mergeCorePackage(corePackage: pxt.PackageConfig, dependencies = {} as pxt.Map<string>): pxt.Map<string> {
+    for (const dep of Object.keys(dependencies)) {
+        const verSpec = dependencies[dep];
+
+        if (pxt.appTarget.bundledpkgs[dep] && (verSpec === "*" || verSpec.startsWith("file:"))) {
+            const bundled = pxt.appTarget.bundledpkgs[dep];
+            const config = pxt.U.jsonTryParse(bundled[pxt.CONFIG_NAME]);
+
+            if (config?.core) {
+                return dependencies;
+            }
+        }
+    }
+
+    return pxt.tutorial.mergeTutorialDependencies(corePackage.dependencies, dependencies);
+}
+
 function checkFileSize(files: string[]): number {
     if (!pxt.appTarget.cloud)
         return 0;
@@ -6234,6 +6400,8 @@ function internalCheckDocsAsync(compileSnippets?: boolean, re?: string, fix?: bo
     // only check each snippet once.
     const existingSnippets: pxt.Map<boolean> = {};
     let snippets: CodeSnippet[] = [];
+
+    const blocksprjConfig = readBlocksprjConfig();
 
     const maxFileSize = checkFileSize(nodeutil.allFiles("docs", { maxDepth: 10, allowMissing: true, includeDirs: true, ignoredFileMarker: ".ignorelargefiles" }));
     if (!pxt.appTarget.ignoreDocsErrors
@@ -6407,7 +6575,7 @@ function internalCheckDocsAsync(compileSnippets?: boolean, re?: string, fix?: bo
         }
 
         // look for snippets
-        getCodeSnippets(entrypath, md).forEach((snippet, snipIndex) => addSnippet(snippet, entrypath, snipIndex, entrypath));
+        getCodeSnippets(entrypath, md, blocksprjConfig).forEach((snippet, snipIndex) => addSnippet(snippet, entrypath, snipIndex, entrypath));
     }
 
     nodeutil.mkdirP("temp");
@@ -6452,8 +6620,7 @@ function internalCheckDocsAsync(compileSnippets?: boolean, re?: string, fix?: bo
                                     continue;
                                 }
                                 const tutorial = pxt.tutorial.parseTutorial(tutorialMd);
-                                const pkgs: pxt.Map<string> = { "blocksprj": "*" };
-                                pxt.Util.jsonMergeFrom(pkgs, pxt.gallery.parsePackagesFromMarkdown(tutorialMd) || {});
+                                const pkgs = mergeCorePackage(blocksprjConfig, pxt.gallery.parsePackagesFromMarkdown(tutorialMd) || {});
 
                                 let extraFiles: Map<string> = null;
 
@@ -6470,7 +6637,7 @@ function internalCheckDocsAsync(compileSnippets?: boolean, re?: string, fix?: bo
                                     || (tutorial.language == "python")) {
                                     tutorial.steps
                                         .filter(step => !!step.contentMd)
-                                        .forEach((step, stepIndex) => getCodeSnippets(`${card.name}-step${stepIndex}`, step.contentMd)
+                                        .forEach((step, stepIndex) => getCodeSnippets(`${card.name}-step${stepIndex}`, step.contentMd, blocksprjConfig)
                                             .forEach((snippet, snippetIndex) => {
                                                 snippet.packages = pkgs;
                                                 snippet.extraFiles = extraFiles;
@@ -6512,8 +6679,7 @@ function internalCheckDocsAsync(compileSnippets?: boolean, re?: string, fix?: bo
                                     continue;
                                 }
                                 const prj = pxt.gallery.parseExampleMarkdown(card.name, exMd);
-                                const pkgs: pxt.Map<string> = { "blocksprj": "*" };
-                                pxt.U.jsonMergeFrom(pkgs, prj.dependencies);
+                                const pkgs = mergeCorePackage(blocksprjConfig, prj.dependencies);
 
                                 let extraFiles: Map<string> = undefined;
 
@@ -6589,6 +6755,8 @@ function internalCacheUsedBlocksAsync(): Promise<Map<pxt.BuiltTutorialInfo>> {
     const mdRegex = /\.md$/;
     const targetDirs = pxt.appTarget.cacheusedblocksdirs;
     const builtTututorialInfo: Map<pxt.BuiltTutorialInfo> = {};
+    const blocksprjConfig = readBlocksprjConfig();
+
     if (targetDirs) {
         targetDirs.forEach(dir => {
             pxt.log(`looking for tutorial markdown in ${dir}`);
@@ -6606,8 +6774,9 @@ function internalCacheUsedBlocksAsync(): Promise<Map<pxt.BuiltTutorialInfo>> {
             pxt.log(`error resolving tutorial markdown at ${path}`);
         }
         const tutorial = pxt.tutorial.parseTutorial(md) as TutorialInfo;
-        const pkgs: pxt.Map<string> = { "blocksprj": "*" };
-        pxt.Util.jsonMergeFrom(pkgs, pxt.gallery.parsePackagesFromMarkdown(md) || {});
+        const tutorialDeps = pxt.gallery.parsePackagesFromMarkdown(md) || {};
+        const pkgs: pxt.Map<string> = mergeCorePackage(blocksprjConfig, tutorialDeps);
+
         tutorial.pkgs = pkgs;
         tutorial.path = path;
 
@@ -6725,7 +6894,7 @@ export interface CodeSnippet {
     src?: string;
 }
 
-export function getCodeSnippets(fileName: string, md: string): CodeSnippet[] {
+export function getCodeSnippets(fileName: string, md: string, baseConfig: pxt.PackageConfig): CodeSnippet[] {
     const supported: pxt.Map<string> = {
         "blocks": "ts",
         "block": "ts",
@@ -6751,21 +6920,20 @@ export function getCodeSnippets(fileName: string, md: string): CodeSnippet[] {
         };
     }
 
-
-    const pkgs: pxt.Map<string> = {
-        "blocksprj": "*"
-    }
-    snippets.filter(snip => snip.type == "package")
+    const tutorialDeps = snippets.filter(snip => snip.type == "package")
         .map(snip => snip.code.split('\n'))
-        .forEach(lines => lines
-            .map(l => l.replace(/\s*$/, ''))
-            .filter(line => !!line)
-            .forEach(line => {
+        .reduce((acc, lines) => {
+            for (let line of lines) {
+                line = line.replace(/\s*$/, '');
+                if (!line) continue;
                 const i = line.indexOf('=');
-                if (i < 0) pkgs[line] = "*";
-                else pkgs[line.substring(0, i)] = line.substring(i + 1);
-            })
-        );
+                if (i < 0) acc[line] = "*";
+                else acc[line.substring(0, i).trim()] = line.substring(i + 1);
+            }
+            return acc;
+        }, {} as pxt.Map<string>);
+
+    const pkgs = mergeCorePackage(baseConfig, tutorialDeps);
 
     const pkgName = fileName.replace(/\\/g, '-').replace(/.md$/i, '');
     return codeSnippets.map((snip, i) => {
@@ -7227,7 +7395,7 @@ ${pxt.crowdin.KEY_VARIABLE} - crowdin key
             update: { description: "(package only) Updates pxt-core reference to the latest release" },
             upload: { description: "(package only) Upload after bumping" },
             pr: { description: "Bump via pull request rather than direct push" },
-            nopr: { description: "Bump via direct push rather than pull request (overrides --pr)" },
+            nopr: { description: "Force a direct bump (overrides --pr and protection detection)" },
             version: {
                 description: "Which part of the version to bump, or a complete version number to assign. Defaults to 'patch'",
                 argument: "version",
@@ -7351,6 +7519,9 @@ ${pxt.crowdin.KEY_VARIABLE} - crowdin key
             bump: {
                 description: "bump version number prior to package"
             },
+            nopr: {
+                description: "With --bump, force a direct bump rather than a pull request"
+            },
             cloudbuild: {
                 description: "(deprecated) forces build to happen in the cloud",
                 aliases: ["cloud", "cloud-build", "cb"]
@@ -7456,7 +7627,13 @@ ${pxt.crowdin.KEY_VARIABLE} - crowdin key
                 argument: "backport",
                 type: "number",
             },
-            https: { description: "use https protocol instead of http"}
+            https: { description: "use https protocol instead of http"},
+            localRepo: {
+                description: "serve a GitHub repository from a local directory, as owner/repo=dir; repeatable, and applied over the entries of pxtlocal.json",
+                aliases: ["local-repo"],
+                argument: "repo",
+                repeatable: true
+            }
         }
     }, serveAsync);
 

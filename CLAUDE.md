@@ -15,3 +15,16 @@ Microsoft's files. Default branch `master`.
   - Keep Microsoft's lockfile and Mocha; don't update their dependencies.
   - The child comes only from `/api/user-info` (the login headers nginx
     sets), loaded before any project; never keep a copy in `localStorage`.
+
+## Updating from Microsoft
+
+1. Fetch Microsoft's release tag (pick the pxt version that the
+   makecode-arcade release you're moving to needs):
+   `git fetch --no-tags https://github.com/microsoft/pxt.git 'refs/tags/vX.Y.Z:refs/upstream/vX.Y.Z'`.
+2. On a `chore/upstream-X.Y` branch, `git merge refs/upstream/vX.Y.Z`.
+   Keep Microsoft's dependency versions; keep our behaviour in clashes.
+3. Check that every hook into `ctrl-alt-code-custom/` is still there, then
+   `npm install --registry=https://registry.npmjs.org --package-lock=false`,
+   `npm run build`, `make check`, and try it with makecode-arcade.
+4. Merge the PR with **"Create a merge commit", not squash**, so git keeps
+   Microsoft's history and the next update only has new clashes.

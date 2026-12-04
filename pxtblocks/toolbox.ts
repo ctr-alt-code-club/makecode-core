@@ -3,6 +3,10 @@
 import * as Blockly from "blockly";
 import { flyoutCategory, getAllFunctionDefinitionBlocks, LOCALIZATION_NAME_MUTATION_KEY } from "./plugins/functions";
 import { DRAGGABLE_PARAM_INPUT_PREFIX } from "./loader";
+import { COLOR_PICKER_BLOCK_TYPE } from "./plugins/colorpicker/colorPickerBlock";
+import { generateColorPickerStringShadowDom } from "./plugins/colorpicker/colorPickerStringBlock";
+import { generateColorPickerNumberShadowDom } from "./plugins/colorpicker/colorPickerNumberBlock";
+import { fromFormatToHex, fromHexToFormat, fromHSVToFormat, getFieldTypesForFormat } from "./plugins/colorpicker/util";
 
 const primitiveTypeRegex = /^(string|number|boolean)$/;
 
@@ -111,6 +115,19 @@ export function createShadowValue(info: pxtc.BlocksInfo, p: pxt.blocks.BlockPara
     shadow.setAttribute("type", shadowId || (isArray ? 'lists_create_with' : typeInfo && typeInfo.block || p.type));
     shadow.setAttribute("colour", "#fff");
 
+    const shadowSymbol = info.blocksById[shadowId];
+    if (shadowId === COLOR_PICKER_BLOCK_TYPE || shadowSymbol?.attributes.builtinBlockId === COLOR_PICKER_BLOCK_TYPE) {
+        const contributor = shadowSymbol || info.blocks.find(block => block.attributes.builtinBlockId === COLOR_PICKER_BLOCK_TYPE);
+        const defaults = contributor && pxt.blocks.compileInfo(contributor).parameters[0];
+        value.replaceChild(createColorPickerBlock(
+            defaultV !== undefined ? defaultV : defaults?.defaultValue,
+            p.fieldOptions?.format || defaults?.fieldOptions?.format,
+            contributor?.attributes.color,
+            true
+        ), shadow);
+        return value;
+    }
+
     if (isArray) {
         // if an array of booleans, numbers, or strings
         if (typeInfo && !shadowId) {
@@ -189,19 +206,19 @@ export function createShadowValue(info: pxtc.BlocksInfo, p: pxt.blocks.BlockPara
 
     let mut: HTMLElement;
     if (p.range) {
-        mut = document.createElement('mutation');
-        mut.setAttribute('min', p.range.min.toString());
-        mut.setAttribute('max', p.range.max.toString());
-        mut.setAttribute('label', p.actualName.charAt(0).toUpperCase() + p.actualName.slice(1));
+        mut = document.createElement("mutation");
+        mut.setAttribute("min", p.range.min.toString());
+        mut.setAttribute("max", p.range.max.toString());
+        mut.setAttribute("label", p.actualName.charAt(0).toUpperCase() + p.actualName.slice(1));
         if (p.fieldOptions) {
-            if (p.fieldOptions['step']) mut.setAttribute('step', p.fieldOptions['step']);
-            if (p.fieldOptions['color']) mut.setAttribute('color', p.fieldOptions['color']);
-            if (p.fieldOptions['precision']) mut.setAttribute('precision', p.fieldOptions['precision']);
+            if (p.fieldOptions["step"]) mut.setAttribute("step", p.fieldOptions["step"]);
+            if (p.fieldOptions["color"]) mut.setAttribute("color", p.fieldOptions["color"]);
+            if (p.fieldOptions["precision"]) mut.setAttribute("precision", p.fieldOptions["precision"]);
         }
     }
 
     if (p.fieldOptions) {
-        if (!mut) mut = document.createElement('mutation');
+        if (!mut) mut = document.createElement("mutation");
         mut.setAttribute(`customfield`, JSON.stringify(p.fieldOptions));
     }
 
@@ -219,6 +236,9 @@ export function createShadowValue(info: pxtc.BlocksInfo, p: pxt.blocks.BlockPara
                     while (shadowXml.firstChild) {
                         shadow.appendChild(shadowXml.firstChild.cloneNode(true));
                         shadowXml.firstChild.remove();
+                    }
+                    if (shadowSymbol.attributes.builtinBlockId) {
+                        shadow.setAttribute("type", shadowSymbol.attributes.builtinBlockId);
                     }
                 }
             }
@@ -285,6 +305,9 @@ function createFlyoutLabel(name: string, color?: string, icon?: string, iconClas
         }
         else {
             headingLabel.setAttribute('web-icon-class', `blocklyFlyoutIcon${name}`);
+            if (pxt.toolbox.isImageIcon(icon)) {
+                headingLabel.setAttribute('web-icon-image', pxt.Util.pathJoin(pxt.webConfig.commitCdnUrl, encodeURI(icon)));
+            }
         }
     }
     return headingLabel;
@@ -306,6 +329,10 @@ export function createFlyoutGap(gap: number) {
 export function createToolboxBlock(info: pxtc.BlocksInfo, fn: pxtc.SymbolInfo, comp: pxt.blocks.BlockCompileInfo, isShadow = false, maxRecursion = 0): HTMLElement {
     let parent: HTMLElement;
     let parentInput: HTMLElement;
+
+    if (fn.attributes.builtinBlockId) {
+        return createBuiltinBlock(fn, comp, isShadow);
+    }
 
     if (fn.attributes.toolboxParent) {
         const parentFn = info.blocksById[fn.attributes.toolboxParent];
@@ -576,3 +603,51 @@ export function createFunctionsFlyoutCategory(workspace: Blockly.WorkspaceSvg) {
 
     return res;
 };
+
+function createBuiltinBlock(fn: pxtc.SymbolInfo, comp: pxt.blocks.BlockCompileInfo, isShadow: boolean) {
+    const id = fn.attributes.builtinBlockId;
+    if (id === COLOR_PICKER_BLOCK_TYPE) {
+        const defaults = comp.parameters[0];
+        return createColorPickerBlock(defaults?.defaultValue, defaults?.fieldOptions?.format, fn.attributes.color, isShadow);
+    }
+
+    pxt.warn(`Unsupported builtin block id: ${id}`);
+    return undefined;
+}
+
+function createColorPickerBlock(defaultValue: string, requestedFormat: string, blockColor: string, isShadow: boolean): HTMLElement {
+    if (defaultValue?.charAt(0) === '"') defaultValue = JSON.parse(defaultValue);
+    const formatName = ["rgb", "hsv", "hsl", "cmyk", "hex"].indexOf(requestedFormat) >= 0 ? requestedFormat : "rgb";
+    const rgb = Number(defaultValue) || 0;
+    const hex = typeof defaultValue === "string" && /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(defaultValue)
+        ? defaultValue : fromFormatToHex("rgb", [rgb >> 16 & 255, rgb >> 8 & 255, rgb & 255]);
+    const block = document.createElement(isShadow ? "shadow" : "block");
+    block.setAttribute("type", COLOR_PICKER_BLOCK_TYPE);
+    const mutation = document.createElement("mutation");
+    if (blockColor) mutation.setAttribute("color", blockColor);
+    const hsv = fromHexToFormat("hsv", hex);
+    ["hue", "saturation", "value"].forEach((name, index) => mutation.setAttribute(name, hsv[index].toString()));
+    block.appendChild(mutation);
+
+    const format = document.createElement("field");
+    format.setAttribute("name", "FORMAT");
+    format.textContent = formatName;
+    block.appendChild(format);
+
+    if (formatName === "hex") {
+        const input = document.createElement("value");
+        input.setAttribute("name", "HEX_INPUT");
+        input.appendChild(generateColorPickerStringShadowDom(hex));
+        block.appendChild(input);
+    }
+    else {
+        const types = getFieldTypesForFormat(formatName);
+        fromHSVToFormat(formatName, hsv).forEach((channel, index) => {
+            const input = document.createElement("value");
+            input.setAttribute("name", "INPUT" + index);
+            input.appendChild(generateColorPickerNumberShadowDom(types[index], channel));
+            block.appendChild(input);
+        });
+    }
+    return block;
+}

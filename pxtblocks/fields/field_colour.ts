@@ -75,6 +75,12 @@ export class FieldColorNumber extends FieldGridDropdown implements FieldCustom {
         this.setValue(text);
     }
 
+    override recomputeAriaContext(): boolean {
+        // The grid plugin queries the focus target even before the field has an SVG.
+        if (!this.fieldGroup_) return false;
+        return super.recomputeAriaContext();
+    }
+
     /**
      * FieldDropdown has complex behaviors for normalizing options that aren't
      * applicable here. Instead, just return the options as-is.
@@ -201,6 +207,24 @@ export class FieldColorNumber extends FieldGridDropdown implements FieldCustom {
         return super.getSize();
     }
 
+    override getScaledBBox(): Blockly.utils.Rect {
+        // the default implementation of getScaledBBox uses the borderRect_, but we set the
+        // display of the borderRect_ to none in applyColour when the field is a full block field.
+        // this implementation comes from getScaledBboxOfBlock in blockly/core/dropdowndiv.ts
+        if (this.borderRect_?.style?.display === "none") {
+            const block = this.getSourceBlock() as Blockly.BlockSvg;
+
+            const blockSvg = block.getSvgRoot();
+            const scale = block.workspace.scale;
+            const scaledHeight = block.height * scale;
+            const scaledWidth = block.width * scale;
+            const xy = Blockly.utils.style.getPageOffset(blockSvg);
+            return new Blockly.utils.Rect(xy.y, xy.y + scaledHeight, xy.x, xy.x + scaledWidth);
+        }
+
+        return super.getScaledBBox();
+    }
+
     /**
      * Updates the colour of the block to reflect whether this is a full
      * block field or not.
@@ -317,7 +341,7 @@ function makeSwatches(
             swatch.title = titles[index];
         }
 
-        return [swatch, colourValueFormat];
+        return [swatch, colourValueFormat, swatch.title || lf("color {0}", allColoursCSSFormat[index])];
     });
 }
 

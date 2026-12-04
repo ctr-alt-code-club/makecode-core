@@ -5,6 +5,7 @@ import * as pkg from "./package";
 import * as data from "./data";
 import * as auth from "./auth";
 import * as core from "./core";
+import * as cmds from "./cmds"
 import * as toolboxeditor from "./toolboxeditor"
 import * as compiler from "./compiler"
 import * as toolbox from "./toolbox";
@@ -17,7 +18,6 @@ import { CreateFunctionDialog } from "./createFunction";
 import { initializeSnippetExtensions } from './snippetBuilder';
 
 import * as pxtblockly from "../../pxtblocks";
-import { KeyboardNavigation } from '@blockly/keyboard-navigation';
 import { WorkspaceSearch } from "@blockly/plugin-workspace-search";
 
 import Util = pxt.Util;
@@ -38,9 +38,21 @@ import { PathObject } from "../../pxtblocks/plugins/renderer/pathObject";
 import { Measurements } from "./constants";
 import { flow, initCopyPaste } from "../../pxtblocks";
 import { initContextMenu } from "../../pxtblocks/contextMenu";
+import { assertMethod } from "../../pxtblocks/monkeyPatches/util";
 import { HIDDEN_CLASS_NAME } from "../../pxtblocks/plugins/flyout/blockInflater";
 import { AIFooter } from "../../react-common/components/controls/AIFooter";
-import { CREATE_VAR_BTN_ID } from "../../pxtblocks/builtins/variables";
+import { getShortcutKeysShort, LIST_SHORTCUTS_SHORTCUT } from "./shortcut_formatting";
+import { FlyoutButton } from "../../pxtblocks/plugins/flyout/flyoutButton";
+import * as backpack from "./components/backpack/service";
+import { BackpackUserError, backpackUserErrorMessage } from "./components/backpack/errors";
+import { BackpackAssetChoice, chooseBackpackAssetAsync } from "./components/backpack/BackpackAssetChooser";
+import { assetToGalleryItem } from "./assets";
+import { addBackpackToProjectAsync, BackpackProjectHost, getBackpackRequirements } from "./components/backpack/project";
+import { BlockSnippetRequirements, ensureBlockSnippetAsync, getBlockSnippetRequirements, getBlockSnippetTypes } from "./blockSnippet";
+import { backpackPreviewAsync } from "./components/backpack/BackpackPreview";
+import { clearBackpackDragState } from "../../pxtblocks/backpackDrag";
+import { BACKPACK_DRAG_OVER_CLASS, getBackpackDragTargets } from "./components/backpack/useBackpackDrag";
+import { projectToolTabId } from "./projectToolsState";
 
 interface CopyDataEntry {
     version: 1;
@@ -49,6 +61,8 @@ interface CopyDataEntry {
     workspaceId: string;
     targetVersion: string;
     headerId: string;
+    /** Workspace comments and older clipboard entries have no block requirements. */
+    requirements?: BlockSnippetRequirements;
 }
 
 export class Editor extends toolboxeditor.ToolboxEditor {
@@ -68,6 +82,9 @@ export class Editor extends toolboxeditor.ToolboxEditor {
     currentFlyoutKey: string;
 
     private ignoreFlyoutPreviousNode = false;
+    private pendingResize = false;
+    private flyoutNavigatorInitialized = false;
+    private keyboardControlsInitialized = false;
 
     protected intersectionObserver: IntersectionObserver;
     private errors: ErrorDisplayInfo[] = [];
@@ -76,9 +93,11 @@ export class Editor extends toolboxeditor.ToolboxEditor {
     protected highlightedStatement: pxtc.LocationInfo;
 
     // Blockly plugins
-    protected keyboardNavigation: KeyboardNavigation;
-
     protected workspaceSearch: WorkspaceSearch;
+    private disposeBackpackWorkspace: () => void;
+    private disposeBackpackEditor: () => void;
+    private pasteInProgress = false;
+    private choosingBackpackAsset = false;
 
     public nsMap: pxt.Map<toolbox.BlockDefinition[]>;
 
@@ -91,7 +110,18 @@ export class Editor extends toolboxeditor.ToolboxEditor {
         this.createTourFromResponse = this.createTourFromResponse.bind(this)
         this.getErrorHelp = this.getErrorHelp.bind(this)
         this.startDebugger = this.startDebugger.bind(this);
+
+        document.addEventListener("keydown", this.trackKeyboardInput, true);
+        document.addEventListener("pointerdown", this.trackPointerInput, true);
     }
+
+    private lastInputModality: "keyboard" | "pointer";
+    private trackKeyboardInput = () => {
+        this.lastInputModality = "keyboard";
+    };
+    private trackPointerInput = () => {
+        this.lastInputModality = "pointer";
+    };
     setBreakpointsMap(breakpoints: pxtc.Breakpoint[], procCallLocations: pxtc.LocationInfo[]): void {
         if (!breakpoints || !this.compilationResult) return;
         const blockToAllBreakpoints: { [index: string]: pxtc.Breakpoint[] } = {};
@@ -159,16 +189,6 @@ export class Editor extends toolboxeditor.ToolboxEditor {
         simulator.driver.setBreakpoints([]);
     }
 
-    handleKeyDown = (e: any) => {
-        if (this.parent.state?.accessibleBlocks) {
-            let charCode = (typeof e.which == "number") ? e.which : e.keyCode
-            if (charCode === 84 /* T Key */) {
-                this.focusToolbox();
-                e.stopPropagation();
-            }
-        }
-    }
-
     setVisible(v: boolean) {
         super.setVisible(v);
         this.isVisible = v;
@@ -182,7 +202,9 @@ export class Editor extends toolboxeditor.ToolboxEditor {
             pxt.Util.toArray(document.querySelectorAll(classes)).forEach((el: HTMLElement) => el.style.display = 'none');
             if (this.editor) Blockly.hideChaff();
             if (this.toolbox) this.toolbox.clearExpandedItem();
+            if (this.editor) clearBackpackDragState(this.editor);
         }
+        backpack.notifyBackpackEditorChanged();
     }
 
     saveToTypeScriptAsync(willOpenTypeScript = false): Promise<string> {
@@ -263,6 +285,7 @@ export class Editor extends toolboxeditor.ToolboxEditor {
                     } catch { }
                     this.loadingXml = false;
                     this.loadingXmlPromise = null;
+                    backpack.notifyBackpackEditorChanged();
                     pxt.perf.measureEnd(Measurements.DomUpdateLoadBlockly, { projectHeaderId: this.parent.state.header?.id });
                     // Do Not Remove: This is used by the skillmap
                     this.parent.onEditorContentLoaded();
@@ -513,7 +536,13 @@ export class Editor extends toolboxeditor.ToolboxEditor {
             pxtblockly.external.setPromptTranslateBlock(dialogs.promptTranslateBlock);
         }
 
-        pxtblockly.external.setCopyPaste(copy, cut, this.pasteCallback, this.copyPrecondition, this.pastePrecondition);
+        pxtblockly.external.setCopyPaste(
+            (workspace, event, shortcut, scope) => workspace instanceof Blockly.WorkspaceSvg
+                && copy(workspace, event, shortcut, scope, this.blockInfo),
+            (workspace, event, shortcut, scope) => workspace instanceof Blockly.WorkspaceSvg
+                && cut(workspace, event, shortcut, scope, this.blockInfo),
+            this.pasteCallback, this.copyPrecondition, this.pastePrecondition
+        );
     }
 
     private initBlocklyToolbox() {
@@ -534,8 +563,9 @@ export class Editor extends toolboxeditor.ToolboxEditor {
         /**
          * Move the toolbox to the edge.
          */
-        const oldToolboxPosition = (Blockly as any).Toolbox.prototype.position;
-        (Blockly as any).Toolbox.prototype.position = function () {
+        assertMethod(Blockly.Toolbox.prototype, "position");
+        const oldToolboxPosition = Blockly.Toolbox.prototype.position;
+        Blockly.Toolbox.prototype.position = function () {
             oldToolboxPosition.call(this);
             editor.resizeToolbox();
         };
@@ -547,26 +577,51 @@ export class Editor extends toolboxeditor.ToolboxEditor {
          * it to select the first category and clear the selection.
          */
         const that = this;
+        if (!this.flyoutNavigatorInitialized) {
+            assertMethod(Blockly.FlyoutNavigator.prototype, "getOutNode");
+            const oldFlyoutGetOutNode = Blockly.FlyoutNavigator.prototype.getOutNode;
+            Blockly.FlyoutNavigator.prototype.getOutNode = function(_node?: Blockly.IFocusableNode | null, _bypassAdjustments = false) {
+                const toolbox = that.editor.getToolbox();
+                if (!toolbox || !that.toolbox) return oldFlyoutGetOutNode.call(this, _node, _bypassAdjustments);
+
+                // Focus the React toolbox tree and return a non-null node so the
+                // left-arrow shortcut doesn't beep. Blockly's subsequent
+                // focusNode(firstItem) is a no-op because React replaced the stock
+                // toolbox DOM, so firstItem's element is detached from the document
+                // and .focus() on it does nothing.
+                const firstItem = toolbox.getToolboxItems()[0];
+                Blockly.getFocusManager().focusNode(firstItem);
+                that.toolbox.focus();
+                return firstItem;
+            }
+            this.flyoutNavigatorInitialized = true;
+        }
+        assertMethod(Blockly.Toolbox.prototype, "getFocusableElement");
         Blockly.Toolbox.prototype.getFocusableElement = function() {
             return that.getToolboxDiv()?.querySelector(".blocklyTreeRoot [role=tree]") as HTMLElement ?? that.getBlocksAreaDiv();
         };
+        assertMethod(Blockly.Toolbox.prototype, "getRestoredFocusableNode");
         Blockly.Toolbox.prototype.getRestoredFocusableNode = function() {
             return null;
         };
+        assertMethod(Blockly.Toolbox.prototype, "onTreeFocus");
         Blockly.Toolbox.prototype.onTreeFocus = function() {
             return;
         };
+        assertMethod(Blockly.Toolbox.prototype, "setSelectedItem");
         Blockly.Toolbox.prototype.setSelectedItem = function (newItem: Blockly.ISelectableToolboxItem | null) {
             if (newItem === null) {
                 that.hideFlyout();
             }
         };
+        assertMethod(Blockly.Toolbox.prototype, "clearSelection");
         Blockly.Toolbox.prototype.clearSelection = function () {
             that.hideFlyout();
             that.toolbox.clearExpandedItem();
         };
+        assertMethod(Blockly.Toolbox.prototype, "onTreeBlur");
         const oldToolboxOnTreeBlur = Blockly.Toolbox.prototype.onTreeBlur;
-        (Blockly.Toolbox as any).prototype.onTreeBlur = function (nextTree: Blockly.IFocusableTree | null) {
+        Blockly.Toolbox.prototype.onTreeBlur = function (nextTree: Blockly.IFocusableTree | null) {
             // If the search box is focused and there are search results, the flyout is set to forceOpen.
             // Otherwise, the flyout closes and then re-opens causing an unpleasant visual effect.
             if ((that.editor.getFlyout() as pxtblockly.CachingFlyout).forceOpen) {
@@ -577,12 +632,14 @@ export class Editor extends toolboxeditor.ToolboxEditor {
             }
             oldToolboxOnTreeBlur.call(this, nextTree);
         };
-        (Blockly.WorkspaceSvg as any).prototype.refreshToolboxSelection = function () {
+        assertMethod(Blockly.WorkspaceSvg.prototype, "refreshToolboxSelection");
+        Blockly.WorkspaceSvg.prototype.refreshToolboxSelection = function (this: any) {
             let ws = this.isFlyout ? this.targetWorkspace : this;
             if (ws && !ws.currentGesture_ && ws.toolbox_ && ws.toolbox_.flyout_) {
                 that.toolbox.refreshSelection();
             }
         };
+        assertMethod(Blockly.WorkspaceSvg.prototype, "getRestoredFocusableNode");
         const oldWorkspaceSvgGetRestoredFocusableNode = Blockly.WorkspaceSvg.prototype.getRestoredFocusableNode;
         Blockly.WorkspaceSvg.prototype.getRestoredFocusableNode = function (previousNode: Blockly.IFocusableNode | null) {
             // Specifically handle flyout case to work with the caching flyout implementation
@@ -590,20 +647,16 @@ export class Editor extends toolboxeditor.ToolboxEditor {
                 (!previousNode || that.isFlyoutItemDisposed(previousNode, previousNode instanceof Blockly.BlockSvg ? previousNode : null) || that.ignoreFlyoutPreviousNode)
             ) {
                 const flyout = that.editor.getFlyout();
-                const node = that.getDefaultFlyoutCursorIfNeeded(flyout);
-                if (node) {
-                    const flyoutCursor = flyout.getWorkspace().getCursor();
-                    // Work around issue with a flyout label being the first item in the flyout.
-                    // Set the cursor node here so the cursor doesn't fall back to last focused block.
-                    flyoutCursor.setCurNode(node);
-                }
+                const navigator = flyout.getWorkspace().getNavigator();
+                const node = navigator.getFirstNode();
                 that.ignoreFlyoutPreviousNode = false;
                 return node;
             }
             return oldWorkspaceSvgGetRestoredFocusableNode.call(this, previousNode);
         };
+        assertMethod(Blockly.WorkspaceSvg.prototype, "onTreeBlur");
         const oldWorkspaceSvgOnTreeBlur = Blockly.WorkspaceSvg.prototype.onTreeBlur;
-        (Blockly.WorkspaceSvg as any).prototype.onTreeBlur = function (nextTree: Blockly.IFocusableNode | null): void {
+        Blockly.WorkspaceSvg.prototype.onTreeBlur = function (nextTree: Blockly.IFocusableTree | null): void {
             // Keep the flyout open whe a variable is created.
             if ((that.editor.getFlyout() as pxtblockly.CachingFlyout)?.forceOpen) {
                 that.setFlyoutForceOpen(false);
@@ -611,7 +664,8 @@ export class Editor extends toolboxeditor.ToolboxEditor {
             }
             oldWorkspaceSvgOnTreeBlur.call(this, nextTree);
         };
-        const oldHideChaff = (Blockly as any).hideChaff;
+        assertMethod(Blockly, "hideChaff");
+        const oldHideChaff = Blockly.hideChaff;
         (Blockly as any).hideChaff = function (opt_allowToolbox?: boolean) {
             oldHideChaff(opt_allowToolbox);
             if (!opt_allowToolbox) that.hideFlyout();
@@ -621,8 +675,9 @@ export class Editor extends toolboxeditor.ToolboxEditor {
     private initWorkspaceSounds() {
         const editor = this;
 
-        const oldAudioPlay = (Blockly as any).WorkspaceAudio.prototype.play;
-        (Blockly as any).WorkspaceAudio.prototype.play = function (name: string, opt_volume?: number) {
+        assertMethod(Blockly.WorkspaceAudio.prototype, "play");
+        const oldAudioPlay = Blockly.WorkspaceAudio.prototype.play;
+        Blockly.WorkspaceAudio.prototype.play = function (name: string, opt_volume?: number) {
             const themeVolume = pxt.appTarget?.appTheme?.blocklySoundVolume;
 
             if (editor?.parent.state.mute === MuteState.Muted) {
@@ -636,103 +691,143 @@ export class Editor extends toolboxeditor.ToolboxEditor {
                     opt_volume = themeVolume;
                 }
             }
-            oldAudioPlay.call(this, name, opt_volume);
+            return oldAudioPlay.call(this, name, opt_volume);
         };
     }
 
-    private unregisterBlocklyShortcutIfExists(shortcutName: string) {
-        if (Blockly.ShortcutRegistry.registry.getRegistry()[shortcutName]) {
-            Blockly.ShortcutRegistry.registry.unregister(shortcutName);
+    private initKeyboardControls() {
+        // Shortcuts are global, so workspace rebuilds must not register or wrap them again.
+        if (this.keyboardControlsInitialized) return;
+
+        Blockly.ShortcutRegistry.registry.register({
+            name: LIST_SHORTCUTS_SHORTCUT,
+            callback: (workspace) => {
+                Blockly.Toast.hide(workspace, "helpHint");
+                return true
+            },
+            keyCodes: [
+                Blockly.ShortcutRegistry.registry.createSerializedKey(Blockly.utils.KeyCodes.SLASH, [
+                    Blockly.utils.KeyCodes.META,
+                ]),
+                Blockly.ShortcutRegistry.registry.createSerializedKey(Blockly.utils.KeyCodes.SLASH, [
+                    Blockly.utils.KeyCodes.CTRL,
+                ]),
+            ]
+        });
+
+        const cleanUpWorkspace = Blockly.ShortcutRegistry.registry.getRegistry()[Blockly.ShortcutItems.names.CLEANUP];
+        Blockly.ShortcutRegistry.registry.unregister(cleanUpWorkspace.name);
+        Blockly.ShortcutRegistry.registry.register({
+            ...cleanUpWorkspace,
+            name: Blockly.ShortcutItems.names.CLEANUP,
+            // The default key is 'c' to "clean up workspace". Use 'f' instead to align with "format code".
+            keyCodes: [Blockly.ShortcutRegistry.registry.createSerializedKey(Blockly.utils.KeyCodes.F, null)],
+            callback: (workspace) => {
+                flow(workspace, { useViewWidth: true });
+                return true
+            }
+        });
+
+        const startMoveShortcut = Blockly.ShortcutRegistry.registry.getRegistry()[Blockly.ShortcutItems.names.START_MOVE];
+        Blockly.ShortcutRegistry.registry.unregister(startMoveShortcut.name);
+        Blockly.ShortcutRegistry.registry.register({
+            ...startMoveShortcut,
+            callback: (workspace, e, shortcut, scope) => {
+                maybeCloneBlockForMove(workspace);
+
+                return startMoveShortcut.callback!(workspace, e, shortcut, scope);
+            }
+        });
+
+        // Blockly's disconnect action unplugs the focused block, which would
+        // pull a duplicate-on-drag block out of its slot. Match the drag/move
+        // behavior instead: leave the original in place and disconnect a clone.
+        const disconnectShortcut = Blockly.ShortcutRegistry.registry.getRegistry()[Blockly.ShortcutItems.names.DISCONNECT];
+        Blockly.ShortcutRegistry.registry.unregister(disconnectShortcut.name);
+        Blockly.ShortcutRegistry.registry.register({
+            ...disconnectShortcut,
+            preconditionFn: (workspace, scope) => {
+                const focused = scope.focusedNode;
+                // duplicate-on-drag blocks (including allowlisted shadows) have special
+                // casing below so allow them through.
+                if (focused instanceof Blockly.BlockSvg && shouldDuplicateOnDrag(focused)) {
+                    return !workspace.isReadOnly() && !workspace.isDragging();
+                }
+                return disconnectShortcut.preconditionFn!(workspace, scope);
+            },
+            callback: (workspace, e, shortcut, scope) => {
+                const focused = Blockly.getFocusManager().getFocusedNode();
+                if (focused instanceof Blockly.BlockSvg && shouldDuplicateOnDrag(focused)) {
+                    Blockly.Events.setGroup(true);
+                    try {
+                        cloneDuplicateOnDragBlock(workspace, focused);
+                    } finally {
+                        Blockly.Events.setGroup(false);
+                    }
+                    return true;
+                }
+
+                return disconnectShortcut.callback!(workspace, e, shortcut, scope);
+            }
+        });
+
+        // Route Blockly's built-in screenreader toggle (Alt/Option+Shift+A) through
+        // MakeCode's persistent setting so the keyboard shortcut, the Settings
+        // menu checkbox, and the stored preference all stay in sync.
+        const toggleScreenreader = Blockly.ShortcutRegistry.registry.getRegistry()[Blockly.ShortcutItems.names.TOGGLE_SCREENREADER];
+        if (toggleScreenreader) {
+            Blockly.ShortcutRegistry.registry.unregister(toggleScreenreader.name);
+            Blockly.ShortcutRegistry.registry.register({
+                ...toggleScreenreader,
+                callback: (workspace, e) => {
+                    this.parent.toggleScreenReaderModeAsync("shortcut");
+                    e.preventDefault();
+                    return true;
+                }
+            });
         }
-    }
 
-    private initAccessibleBlocks() {
-        if (!this.keyboardNavigation) {
-            // Keyboard navigation plugin (note message text is actually in Blockly)
-            // Excludes text used only in the shortcut dialog that we don't use.
-            Object.assign(Blockly.Msg, {
-                EDIT_BLOCK_CONTENTS: lf("Edit Block contents"),
-                MOVE_BLOCK: lf("Move Block"),
-                // Longer versions not used (COMMAND_KEY, OPTION_KEY), short ones used in hints.
-                CONTROL_KEY: lf("Ctrl"),
-                ALT_KEY: lf("Alt"),
-                CUT_SHORTCUT: lf("Cut"),
-                COPY_SHORTCUT: lf("Copy"),
-                PASTE_SHORTCUT: lf("Paste"),
-                HELP_PROMPT: lf("Press %1 for help on keyboard controls"),
-                KEYBOARD_NAV_UNCONSTRAINED_MOVE_HINT: lf("Hold %1 and use arrow keys to move anywhere, then %2 to accept the position"),
-                KEYBOARD_NAV_CONSTRAINED_MOVE_HINT: lf("Use the arrow keys to move, then %1 to accept the position"),
-                KEYBOARD_NAV_COPIED_HINT: lf("Copied. Press %1 to paste."),
-                KEYBOARD_NAV_CUT_HINT: lf("Cut. Press %1 to paste."),
-                // Used for Blocky's toast's close aria label.
-                CLOSE: lf("Close")
-            });
-
-            // Unregister shortcuts that will be re-created when the keyboard nav plugin registers
-            this.unregisterBlocklyShortcutIfExists("keyboard_nav_copy");
-            this.unregisterBlocklyShortcutIfExists("keyboard_nav_cut");
-            this.unregisterBlocklyShortcutIfExists("keyboard_nav_paste");
-
-            this.keyboardNavigation = new KeyboardNavigation(this.editor, {
-                allowCrossWorkspacePaste: true
-            });
-            Blockly.keyboardNavigationController.setIsActive(true);
-
-            const listShortcuts = Blockly.ShortcutRegistry.registry.getRegistry()["list_shortcuts"];
-            Blockly.ShortcutRegistry.registry.unregister(listShortcuts.name);
-            Blockly.ShortcutRegistry.registry.register({
-                ...listShortcuts,
-                keyCodes: [
-                    Blockly.ShortcutRegistry.registry.createSerializedKey(Blockly.utils.KeyCodes.SLASH, [
-                        Blockly.utils.KeyCodes.META,
-                    ]),
-                    Blockly.ShortcutRegistry.registry.createSerializedKey(Blockly.utils.KeyCodes.SLASH, [
-                        Blockly.utils.KeyCodes.CTRL,
-                    ]),
-                ]
-            });
-
-            const cleanUpWorkspace = Blockly.ShortcutRegistry.registry.getRegistry()["clean_up_workspace"];
-            Blockly.ShortcutRegistry.registry.unregister(cleanUpWorkspace.name);
-            Blockly.ShortcutRegistry.registry.register({
-                ...cleanUpWorkspace,
-                // The default key is 'c' to "clean up workspace". Use 'f' instead to align with "format code".
-                keyCodes: [Blockly.ShortcutRegistry.registry.createSerializedKey(Blockly.utils.KeyCodes.F, null)],
-                callback: (workspace) => {
-                    flow(workspace, { useViewWidth: true });
-                    return true
+        Blockly.ShortcutRegistry.registry.register({
+            name: "toggle_simulator",
+            keyCodes: [Blockly.ShortcutRegistry.registry.createSerializedKey(Blockly.utils.KeyCodes.S, null)],
+            preconditionFn: (workspace, scope) => {
+                if (workspace.isFlyout || !scope.focusedNode) {
+                    return false
                 }
-            });
+                return true;
+            },
+            callback: () => {
+                this.parent.startStopSimulator({ clickTrigger: true });
+                return true
+            }
+        });
 
-            const startMoveShortcut = Blockly.ShortcutRegistry.registry.getRegistry()["start_move"];
-            Blockly.ShortcutRegistry.registry.unregister(startMoveShortcut.name);
-            Blockly.ShortcutRegistry.registry.register({
-                ...startMoveShortcut,
-                callback: (workspace, e, shortcut, scope) => {
-                    maybeCloneBlockForMove(workspace);
-
-                    return startMoveShortcut.callback!(workspace, e, shortcut, scope);
+        Blockly.ShortcutRegistry.registry.register({
+            name: "download",
+            keyCodes: [Blockly.ShortcutRegistry.registry.createSerializedKey(Blockly.utils.KeyCodes.L, null)],
+            preconditionFn: (workspace, scope) => {
+                if (workspace.isFlyout || !scope.focusedNode) {
+                    return false
                 }
-            });
-
-
-            const startMoveContextMenuEntry = Blockly.ContextMenuRegistry.registry.getItem("move");
-            Blockly.ContextMenuRegistry.registry.unregister(startMoveContextMenuEntry.id);
-            Blockly.ContextMenuRegistry.registry.register({
-                ...startMoveContextMenuEntry,
-                callback: (scope: Blockly.ContextMenuRegistry.Scope, menuOpenEvent: Event, menuSelectEvent: Event, location: Blockly.utils.Coordinate) => {
-                    maybeCloneBlockForMove(scope.block?.workspace || scope.workspace);
-
-                    return startMoveContextMenuEntry.callback!(scope, menuOpenEvent, menuSelectEvent, location);
+                return true;
+            },
+            callback: () => {
+                if (pxt.commands.onDownloadButtonClick) {
+                    pxt.commands.onDownloadButtonClick();
+                } else {
+                    if (this.parent.shouldShowPairingDialogOnDownload()
+                        && !pxt.packetio.isConnected()
+                        && !pxt.packetio.isConnecting()
+                    ) {
+                        cmds.pairAsync(true).then(() => this.parent.compile());
+                    } else {
+                        this.parent.compile();
+                    }
                 }
-            } as Blockly.ContextMenuRegistry.RegistryItem);
-
-            // This must come after plugin initialization to override context menu
-            // precondition functions set by the keyboard navigation plugin.
-            // We want to customize this behavior and have access to clipboard data to
-            // determined whether paste should be enabled.
-            pxtblockly.initAccessibleBlocksContextMenuItems();
-        }
+                return true
+            }
+        });
+        this.keyboardControlsInitialized = true;
     }
 
     private initWorkspaceSearch() {
@@ -792,6 +887,8 @@ export class Editor extends toolboxeditor.ToolboxEditor {
         let blocklyDiv = document.getElementById('blocksEditor');
         if (!blocklyDiv)
             return;
+        this.disposeBackpackWorkspace?.();
+        this.disposeBackpackEditor?.();
         pxsim.U.clear(blocklyDiv);
 
         // Increase the Blockly connection radius
@@ -799,6 +896,25 @@ export class Editor extends toolboxeditor.ToolboxEditor {
         Blockly.config.connectingSnapRadius = 96;
         this.editor = Blockly.inject(blocklyDiv, this.getBlocklyOptions(forceHasCategories)) as Blockly.WorkspaceSvg;
         pxtblockly.contextMenu.setupWorkspaceContextMenu(this.editor);
+        this.disposeBackpackWorkspace = pxtblockly.registerBackpackWorkspace(this.editor, {
+            isEnabled: () => this.backpackAvailable("code") || this.backpackAvailable("asset"),
+            canSave: block => this.backpackAvailable(pxtblockly.getBackpackCaptureKind(block)),
+            save: block => { void this.saveBlockToBackpackAsync(block); },
+            open: () => backpack.requestBackpackOpen(this.parent.state.header.id, false),
+            dragTargets: getBackpackDragTargets(),
+            hoverClass: BACKPACK_DRAG_OVER_CLASS
+        });
+        this.disposeBackpackEditor = backpack.setBackpackEditor({
+            headerId: () => this.parent.state.header?.id,
+            canImport: kind => this.backpackAvailable(kind),
+            canDrop: target => target instanceof Element && !target.closest(".blocklyFlyout")
+                && target.closest(".blocklyWorkspace") === this.editor.getSvgGroup(),
+            assetEditorContext: () => ({ blocksInfo: this.blockInfo, gallery: pxt.react.getTilemapProject().saveGallerySnapshot(),
+                palette: pxt.appTarget.runtime.palette.slice() }),
+            importAsync: (item, position) => this.importFromBackpackAsync(item, position)
+        });
+
+        (this.editor.getSvgGroup() as SVGElement).addEventListener("focusin", this.onWorkspaceFocus);
 
         // set Blockly Colors
         (async () => {
@@ -815,8 +931,14 @@ export class Editor extends toolboxeditor.ToolboxEditor {
 
         let shouldRestartSim = false;
 
-        this.editor.addChangeListener((ev: any) => {
+        this.editor.addChangeListener((ev: Blockly.Events.Abstract) => {
+            this.onBlockDrag(ev);
             Blockly.Events.disableOrphans(ev);
+
+            if (ev.type === Blockly.Events.VIEWPORT_CHANGE && !this.editor.getToolbox()) {
+                const viewport = ev as Blockly.Events.ViewportChange;
+                if (viewport.scale !== viewport.oldScale) this.parent.forceUpdate();
+            }
 
             const ignoredChanges = [
                 Blockly.Events.UI,
@@ -841,16 +963,6 @@ export class Editor extends toolboxeditor.ToolboxEditor {
                     this.showVariablesFlyout();
                     // Workspace onTreeBlur is not called if the var is created via mouse, so reset state.
                     this.setFlyoutForceOpen(false);
-
-                    if (this.keyboardNavigation) {
-                        const flyout = this.editor.getFlyout();
-                        const flyoutWorkspace = flyout.getWorkspace();
-                        const newCreateVarButtonNode = flyoutWorkspace.lookUpFocusableNode(CREATE_VAR_BTN_ID);
-                        if (newCreateVarButtonNode) {
-                            const flyoutCursor = flyout.getWorkspace().getCursor();
-                            flyoutCursor.setCurNode(newCreateVarButtonNode);
-                        }
-                    }
                 }
             }
 
@@ -859,33 +971,33 @@ export class Editor extends toolboxeditor.ToolboxEditor {
                 this.changeCallback();
                 this.markIncomplete = false;
             }
-            if (ev.type == Blockly.Events.CREATE) {
-                let blockId = ev.xml.getAttribute('type');
-                if (blockId == "variables_set") {
+            if (ev.type == Blockly.Events.BLOCK_CREATE) {
+                const ws = ev.getEventWorkspace_();
+                const block = ws?.getBlockById((ev as Blockly.Events.BlockCreate).blockId)
+                let blockType = block?.type;
+                if (blockType == "variables_set") {
                     // Need to bump suffix in flyout
                     this.clearFlyoutCaches();
                 }
-                if (blockId === pxtc.TS_STATEMENT_TYPE || blockId === pxtc.TS_OUTPUT_TYPE) {
+                if (blockType === pxtc.TS_STATEMENT_TYPE || blockType === pxtc.TS_OUTPUT_TYPE) {
                     this.updateGrayBlocks();
                 }
-                pxt.tickEvent("blocks.create", { "block": blockId }, { interactiveConsent: true });
-                if (ev.xml.tagName == 'SHADOW')
+                pxt.tickEvent("blocks.create", { "block": blockType }, { interactiveConsent: true });
+                if (block?.isShadow())
                     this.cleanUpShadowBlocks();
                 if (!this.parent.state.tutorialOptions || !this.parent.state.tutorialOptions.metadata || !this.parent.state.tutorialOptions.metadata.flyoutOnly)
                     this.parent.setState({ hideEditorFloats: false });
-                workspace.fireEvent({ type: 'create', editor: 'blocks', blockId } as pxt.editor.CreateEvent);
+                workspace.fireEvent({ type: 'create', editor: 'blocks', blockId: blockType } as pxt.editor.CreateEvent);
             }
             else if (ev.type == Blockly.Events.VAR_CREATE || ev.type == Blockly.Events.VAR_RENAME || ev.type == Blockly.Events.VAR_DELETE) {
                 // a new variable name is used or blocks were removed,
                 // clear the toolbox caches as some blocks may need to be recomputed
                 this.clearFlyoutCaches();
             }
-            else if (ev.type == Blockly.Events.UI) {
-                if (ev.element == 'category') {
-                    let toolboxVisible = !!ev.newValue;
-                    if (toolboxVisible) pxt.setInteractiveConsent(true);
-                    this.parent.setState({ hideEditorFloats: toolboxVisible });
-                }
+            if (ev.type === Blockly.Events.TOOLBOX_ITEM_SELECT) {
+                let toolboxVisible = !!(ev as Blockly.Events.ToolboxItemSelect).newItem;
+                if (toolboxVisible) pxt.setInteractiveConsent(true);
+                this.parent.setState({ hideEditorFloats: toolboxVisible });
             }
             else if (ev.type === pxtblockly.FIELD_EDITOR_OPEN_EVENT_TYPE) {
                 const openEvent = ev as pxtblockly.FieldEditorOpenEvent;
@@ -907,13 +1019,16 @@ export class Editor extends toolboxeditor.ToolboxEditor {
         })
 
         this.editor.addChangeListener((e) => {
-            if (e.type === Blockly.Events.BLOCK_MOVE) {
+            if (e.type === Blockly.Events.BLOCK_MOVE && e.recordUndo) {
                 const parent = this.editor.getBlockById((e as Blockly.Events.BlockMove).newParentId);
-                if (parent && parent.isShadow()) {
+                const child = this.editor.getBlockById((e as Blockly.Events.BlockMove).blockId);
+                // Nested shadows change during picker format switches; only promote real inputs.
+                if (parent?.isShadow() && parent.outputConnection?.targetConnection
+                    && child && !child.isShadow() && child.getParent() === parent) {
                     Blockly.Events.setGroup(e.group)
                     const json = Blockly.serialization.blocks.save(parent);
                     // Dispose of the original block so it doesn't get saved in the parent connection's shadow state.
-                    this.editor.getBlockById((e as Blockly.Events.BlockMove).blockId).dispose();
+                    child.dispose();
                     const dupe = Blockly.serialization.blocks.append(json, this.editor, { recordUndo: true });
                     parent.outputConnection.targetConnection.connect(dupe.outputConnection);
                     Blockly.Events.setGroup(false);
@@ -922,7 +1037,6 @@ export class Editor extends toolboxeditor.ToolboxEditor {
         })
 
 
-        const accessibleBlocksEnabled = data.getData<boolean>(auth.ACCESSIBLE_BLOCKS)
         if (this.shouldShowCategories()) {
             this.renderToolbox();
         }
@@ -931,17 +1045,10 @@ export class Editor extends toolboxeditor.ToolboxEditor {
         this.initBlocklyToolbox();
         this.initWorkspaceSounds();
         initContextMenu();
-        initCopyPaste(accessibleBlocksEnabled);
-        // This must come after initCopyPaste and initContextMenu.
-        // initCopyPaste overrides the default cut, copy, paste shortcuts.
-        // The keyboard navigation plugin utilizes these cut, copy and paste shortcuts
-        // and wraps them with additional behaviours (e.g., toast notifications).
-        // initContextMenu overrides the default context menu options. The plugin
-        // decorates the duplicate block context menu item to display the shortcut.
-        if (accessibleBlocksEnabled) {
-            this.initAccessibleBlocks();
-        }
+        initCopyPaste();
+        this.initKeyboardControls();
         this.initWorkspaceSearch();
+        this.setScreenReaderMode(data.getData<boolean>(auth.SCREEN_READER_MODE));
         this.setupIntersectionObserver();
         this.resize();
 
@@ -974,9 +1081,23 @@ export class Editor extends toolboxeditor.ToolboxEditor {
         const blocklyDiv = this.getBlocksEditorDiv();
         // Position blocklyDiv over blocklyArea.
         if (blocklyDiv && this.editor) {
+            // A pinned flyout's scrollbars can shift the workspace origin underneath a drag.
+            if (!this.editor.options.hasCategories && this.editor.isDragging()
+                && this.editor.getAllBlocks(false).some(block => block.isDragging())) {
+                this.pendingResize = true;
+                return;
+            }
+            this.pendingResize = false;
             Blockly.svgResize(this.editor);
             this.resizeToolbox();
             this.resizeFieldEditorView();
+        }
+    }
+
+    private onBlockDrag(event: Blockly.Events.Abstract): void {
+        if (this.pendingResize && event.type === Blockly.Events.BLOCK_DRAG
+            && (event as Blockly.Events.BlockDrag).isStart === false) {
+            this.resize();
         }
     }
 
@@ -1015,11 +1136,63 @@ export class Editor extends toolboxeditor.ToolboxEditor {
     }
 
     focusWorkspace() {
-        const accessibleBlocksEnabled = data.getData<boolean>(auth.ACCESSIBLE_BLOCKS)
-        if (accessibleBlocksEnabled) {
-            (this.editor.getSvgGroup() as SVGElement).focus();
-            Blockly.hideChaff();
+        (this.editor.getSvgGroup() as SVGElement).focus();
+        Blockly.hideChaff();
+    }
+
+    // Screen reader mode is the MakeCode-persisted equivalent of Blockly's
+    // built-in screenreader toggle: it disables navigation looping (so screen
+    // reader users hit a clear start/end) and enables audio cues when keyboard
+    // navigation changes nesting level.
+    setScreenReaderMode(enabled: boolean, hintStyle?: "shortcut" | "menu") {
+        if (!this.editor) return;
+        Blockly.keyboardNavigationController.setScopeChangeAudioCuesEnabled(enabled);
+        this.editor.getNavigator().setNavigationLoops(!enabled);
+        (this.editor.getToolbox() as Blockly.Toolbox)?.getNavigator()?.setNavigationLoops(!enabled);
+        this.editor.getFlyout()?.getWorkspace().getNavigator().setNavigationLoops(!enabled);
+        if (hintStyle) this.showScreenReaderModeHint(enabled, hintStyle);
+    }
+
+    private showScreenReaderModeHint(enabled: boolean, hintStyle: "shortcut" | "menu") {
+        if (!this.editor) return;
+        let message: string;
+        if (hintStyle === "shortcut") {
+            const template = enabled
+                ? Blockly.Msg["SCREENREADER_MODE_ENABLED"]
+                : Blockly.Msg["SCREENREADER_MODE_DISABLED"];
+            if (!template) return;
+            const shortcut = getShortcutKeysShort(Blockly.ShortcutItems.names.TOGGLE_SCREENREADER);
+            message = shortcut ? template.replace("%1", shortcut) : template;
+        } else {
+            message = enabled
+                ? lf("Screen reader mode on")
+                : lf("Screen reader mode off");
         }
+        Blockly.Toast.show(this.editor, {
+            message,
+            duration: 7,
+            id: "screenreaderModeHint",
+        });
+    }
+
+    private workspaceHasBeenFocused = false;
+    private onWorkspaceFocus = () => {
+        if (this.workspaceHasBeenFocused) return;
+        this.workspaceHasBeenFocused = true;
+        if (this.lastInputModality === "keyboard") {
+            this.showKeyboardControlsHint();
+        }
+    };
+
+    showKeyboardControlsHint() {
+        if (!this.editor || !Blockly.Msg["HELP_PROMPT"]) return;
+        const shortcut = getShortcutKeysShort(LIST_SHORTCUTS_SHORTCUT);
+        if (!shortcut) return;
+        Blockly.Toast.show(this.editor, {
+            message: Blockly.Msg["HELP_PROMPT"].replace("%1", shortcut),
+            id: "helpHint",
+            oncePerSession: true,
+        });
     }
 
     hasUndo() {
@@ -1050,12 +1223,12 @@ export class Editor extends toolboxeditor.ToolboxEditor {
 
     zoomIn() {
         if (!this.editor) return;
-        this.editor.zoomCenter(0.8);
+        this.editor.zoomCenter(5);
     }
 
     zoomOut() {
         if (!this.editor) return;
-        this.editor.zoomCenter(-0.8);
+        this.editor.zoomCenter(-5);
     }
 
     setScale(scale: number) {
@@ -1067,6 +1240,8 @@ export class Editor extends toolboxeditor.ToolboxEditor {
 
     closeFlyout() {
         if (!this.editor) return;
+        // E.g. a context menu on a flyout block.
+        Blockly.hideChaff(true);
         this.hideFlyout();
     }
 
@@ -1092,6 +1267,8 @@ export class Editor extends toolboxeditor.ToolboxEditor {
                     <ErrorList
                         errors={this.errors}
                         onSizeChange={this.onErrorListResize}
+                        collapsedByUser={this.parent.state.errorListCollapsed}
+                        onUserCollapse={this.setErrorListCollapsePreference}
                         getErrorHelp={this.getErrorHelp}
                         showLoginDialog={this.parent.showLoginDialog}
                         startDebugger={this.startDebugger}
@@ -1103,6 +1280,12 @@ export class Editor extends toolboxeditor.ToolboxEditor {
 
     onErrorListResize() {
         this.parent.fireResize();
+    }
+
+    protected setErrorListCollapsePreference = (collapsed: boolean) => {
+        this.parent.setState({
+            errorListCollapsed: collapsed
+        });
     }
 
     onExceptionDetected(exception: pxsim.DebuggerBreakpointMessage) {
@@ -1295,11 +1478,8 @@ export class Editor extends toolboxeditor.ToolboxEditor {
     }
 
     public moveFocusToFlyout() {
-        if (this.keyboardNavigation) {
-            // It's the nested workspace focus tree that takes focus for navigation.
-            Blockly.FocusManager.getFocusManager().focusTree(this.editor.getFlyout().getWorkspace())
-            this.setDefaultFlyoutCursorIfNeeded(this.editor.getFlyout());
-        }
+        // It's the nested workspace focus tree that takes focus for navigation.
+        Blockly.FocusManager.getFocusManager().focusTree(this.editor.getFlyout().getWorkspace())
     }
 
     // Modified from blockly-keyboard-experimentation plugin
@@ -1312,40 +1492,13 @@ export class Editor extends toolboxeditor.ToolboxEditor {
         if (sourceBlock?.disposed || sourceBlock?.hasDisabledReason(HIDDEN_CLASS_NAME)) {
             return true;
         }
-        if (node instanceof Blockly.FlyoutButton) {
-            return node.getSvgRoot().parentNode === null;
+        if (node instanceof FlyoutButton) {
+            return node.isDisposed();
         }
         if (!sourceBlock) {
             return true;
         }
         return false;
-    }
-
-    // Modified from blockly-keyboard-experimentation plugin
-    // https://github.com/google/blockly-keyboard-experimentation/blob/main/src/navigation.ts
-    getDefaultFlyoutCursorIfNeeded(flyout: Blockly.IFlyout): Blockly.IBoundedElement & Blockly.IFocusableNode | null {
-        const flyoutCursor = flyout.getWorkspace().getCursor();
-        if (!flyoutCursor) {
-            return null;
-        }
-        const curNode = flyoutCursor.getCurNode();
-        const sourceBlock = flyoutCursor.getSourceBlock();
-        if (curNode && !this.isFlyoutItemDisposed(curNode, sourceBlock)) {
-            return null;
-        }
-        const flyoutContents = flyout.getContents();
-        const defaultFlyoutItem = flyoutContents[0];
-        if (!defaultFlyoutItem) return null;
-        return defaultFlyoutItem.getElement();
-    }
-
-    // Split from getDefaultFlyoutCursorIfNeeded in order to return the default flyout cursor separately
-    private setDefaultFlyoutCursorIfNeeded(flyout: Blockly.IFlyout): void {
-        const defaultFlyoutItemElement = this.getDefaultFlyoutCursorIfNeeded(flyout)
-        if (defaultFlyoutItemElement) {
-            const flyoutCursor = flyout.getWorkspace().getCursor();
-            flyoutCursor.setCurNode(defaultFlyoutItemElement);
-        }
     }
 
     renderToolbox(immediate?: boolean) {
@@ -1405,15 +1558,17 @@ export class Editor extends toolboxeditor.ToolboxEditor {
     showPackageDialog() {
         pxt.tickEvent("blocks.addpackage");
         if (this.editor.getToolbox()) this.editor.getToolbox().clearSelection();
-        this.parent.showPackageDialog();
+        this.parent.showPackageDialog(true);
     }
 
     showVariablesFlyout() {
-        this.showFlyoutInternal_(Blockly.Variables.flyoutCategory(this.editor, true), "variables");
+        this.showFlyoutInternal_(pxtblockly.createVariablesFlyoutCategory(this.editor), "variables");
+        this.setFlyoutLabel(lf("Variables"));
     }
 
     showFunctionsFlyout() {
         this.showFlyoutInternal_(pxtblockly.createFunctionsFlyoutCategory(this.editor), "functions", true);
+        this.setFlyoutLabel(lf("Functions"));
     }
 
     getViewState() {
@@ -1497,11 +1652,6 @@ export class Editor extends toolboxeditor.ToolboxEditor {
                             window.open(url, 'docs');
                         }
                     });
-
-                    const accessibleBlocksEnabled = data.getData<boolean>(auth.ACCESSIBLE_BLOCKS)
-                    if (accessibleBlocksEnabled) {
-                        KeyboardNavigation.registerKeyboardNavigationStyles();
-                    }
 
                     this.prepareBlockly();
                 })
@@ -1818,7 +1968,17 @@ export class Editor extends toolboxeditor.ToolboxEditor {
         if (this.editor.options.hasCategories === hasCategories) {
             // Toolbox is consistent with current mode, safe to update
             if (hasCategories) {
-                this.toolbox.setState({ loading: false, categories: this.getAllCategories(), showSearchBox: this.shouldShowSearch() });
+                const allCategories = this.getAllCategories()
+                this.toolbox.setState({ loading: false, categories: allCategories, showSearchBox: this.shouldShowSearch() });
+                // To include the toolbox category in the Blockly 'where am I' screen reader shortcuts (i and shift + i),
+                // the Blockly toolbox must be populated with categories that include their color and name.
+                const allCategoriesToToolboxItemInfo = allCategories.map(c => ({
+                    kind: "category",
+                    name: c.name ? c.name : Util.capitalize(c.nameid),
+                    colour: c.color,
+                    contents: [] as Blockly.utils.toolbox.ToolboxItemInfo[]
+                }));
+                this.editor.getToolbox().render({contents: allCategoriesToToolboxItemInfo});
             } else {
                 this.showFlyoutOnlyToolbox();
             }
@@ -1831,8 +1991,6 @@ export class Editor extends toolboxeditor.ToolboxEditor {
 
             const refreshBlockly = () => {
                 this.delayLoadXml = this.getCurrentSource();
-                this.editor = undefined;
-                this.cleanupKeyboardNavigation();
                 this.prepareBlockly(hasCategories);
                 this.domUpdate();
                 this.editor.scrollCenter();
@@ -1851,18 +2009,6 @@ export class Editor extends toolboxeditor.ToolboxEditor {
             }
         }
         pxt.perf.measureEnd(Measurements.RefreshToolbox)
-    }
-
-    cleanupKeyboardNavigation() {
-        if (this.keyboardNavigation) {
-            // This event doesn't always get cleaned up properly when a move is completed.
-            // Clear out any lingering registrations just in case.
-            // (This is already patched in blockly, but we need an update to get it)
-            this.unregisterBlocklyShortcutIfExists("commitMove");
-            this.keyboardNavigation.dispose();
-            this.keyboardNavigation = undefined;
-            initCopyPaste(false, true); // Re-initialize old copy/paste handlers
-        }
     }
 
     filterToolbox(showCategories?: boolean) {
@@ -1925,12 +2071,21 @@ export class Editor extends toolboxeditor.ToolboxEditor {
         return res;
     }
 
+    public setFlyoutLabel(categoryName: string) {
+        const blockCanvas = this.editor.getFlyout().getWorkspace().getBlockCanvas();
+        blockCanvas.ariaLabel = lf("{0} blocks", categoryName);
+    }
+
     public hideFlyout() {
         if (this.editor.getToolbox()) {
             this.ignoreFlyoutPreviousNode = true;
             this.editor.getFlyout().hide();
         }
         if (this.toolbox) this.toolbox.clear();
+    }
+
+    public isFlyoutVisible(): boolean {
+        return !!this.editor?.getFlyout()?.isVisible();
     }
 
     public setFlyoutForceOpen(forceOpen: boolean) {
@@ -2243,6 +2398,10 @@ export class Editor extends toolboxeditor.ToolboxEditor {
     }
 
     private showFlyoutInternal_(xmlList: Element[], flyoutName: string = "default", skipCache = false) {
+        // Blockly does this in Toolbox.onClick_ but the React toolbox doesn't trigger
+        // that as there's no valid Blockly toolbox item.
+        Blockly.hideChaff(true);
+
         this.currentFlyoutKey = flyoutName;
         const flyout = this.editor.getFlyout();
         flyout.show(xmlList);
@@ -2413,12 +2572,18 @@ export class Editor extends toolboxeditor.ToolboxEditor {
                 .filter(shadow => !shadow.innerHTML)
                 .forEach((shadow, i) => {
                     let type = shadow.getAttribute('type');
-                    if (type === block.type) return;
+                    if (type === block.type || type === block.attributes.blockId) return;
                     const builtin = snippets.allBuiltinBlocks()[type];
-                    let b = this.getBlockXml(builtin ? builtin : { name: type, type: type, attributes: { blockId: type } }, ignoregap, true);
+                    const info = this.blockInfo.blocksById[type];
+
+                    const shadowType = info?.attributes?.builtinBlockId || type;
+                    let b = this.getBlockXml(builtin || info || { name: type, type: type, attributes: { blockId: type } }, ignoregap, true);
                     // Note: we're setting one innerHTML to another
-                    // eslint-disable-next-line @microsoft/sdl/no-inner-html
-                    if (b && b.length > 0 && b[0] && b[0].getAttribute("type") === type) shadow.innerHTML = b[0].innerHTML;
+                    if (b && b.length > 0 && b[0] && b[0].getAttribute("type") === shadowType) {
+                        // eslint-disable-next-line @microsoft/sdl/no-inner-html
+                        shadow.innerHTML = b[0].innerHTML;
+                        shadow.setAttribute("type", shadowType);
+                    }
                 })
         }
         return [blockXml];
@@ -2478,6 +2643,138 @@ export class Editor extends toolboxeditor.ToolboxEditor {
         }
     }
 
+    private backpackAvailable(kind: pxt.auth.BackpackKind = "code"): boolean {
+        const header = this.parent.state.header;
+        return backpack.isBackpackEnabled() && !!header && !header.temporary
+            && (kind !== "asset" || backpack.isBackpackAssetsEnabled())
+            && (kind === "asset" || !header.tutorial && !this.parent.isTutorial())
+            && !pxt.shell.isReadOnly() && !pxt.appTarget.appTheme.lockedEditor
+            && this.isVisible && this.parent.isBlocksActive() && !!this.blockInfo
+            && !this.loadingXml && !this.delayLoadXml && !!document.getElementById(projectToolTabId("backpack"));
+    }
+
+    private async saveBlockToBackpackAsync(block: Blockly.BlockSvg): Promise<void> {
+        const kind = pxtblockly.getBackpackCaptureKind(block);
+        if (this.choosingBackpackAsset || !this.backpackAvailable(kind)) return;
+        const headerId = this.parent.state.header.id;
+        const signedIn = auth.loggedIn();
+        const userId = auth.userProfile()?.id;
+        const targetId = pxt.appTarget.id;
+        const isCurrentCapture = (): boolean => pxt.appTarget.id === targetId && auth.loggedIn() === signedIn
+            && (!signedIn || auth.userProfile()?.id === userId);
+        let item: pxt.auth.BackpackItem;
+        try {
+            let capture: { code: string; blockText: string; name?: string };
+            if (kind === "asset" && !pxtblockly.getBackpackAssetField(block)) {
+                const fields = pxtblockly.getBackpackAssetFields(block);
+                let field = fields[0];
+                if (fields.length > 1) {
+                    const symbol = this.blockInfo.blocksById[block.type];
+                    const parameters = symbol && pxt.blocks.compileInfo(symbol).definitionNameToParam;
+                    const choices: BackpackAssetChoice[] = fields.map(field => {
+                        const parameter = parameters?.[field.name];
+                        let asset: pxt.Asset;
+                        if (field instanceof pxtblockly.FieldAssetEditor) {
+                            asset = field.getAsset();
+                        } else if (field instanceof pxtblockly.FieldTileset) {
+                            const saved = field.saveState(true);
+                            const project = pxt.react.getTilemapProject();
+                            asset = typeof saved === "string"
+                                ? project.lookupAsset(pxt.AssetType.Tile, saved) || pxt.lookupProjectAssetByTSReference(saved, project)
+                                : project.lookupAsset(pxt.AssetType.Tile, saved.assetId);
+                        }
+                        const preview = asset && assetToGalleryItem(pxt.cloneAsset(asset, true));
+                        return {
+                            fieldName: field.name,
+                            label: (parameter?.labelLocalizationKey && pxtc.getBlockTranslationsCacheKey(parameter.labelLocalizationKey))
+                                || parameter?.label || parameter?.actualName || field.name,
+                            name: asset?.meta?.displayName,
+                            previewURI: preview?.previewURI
+                        };
+                    });
+                    this.choosingBackpackAsset = true;
+                    let selected: string;
+                    try {
+                        selected = await chooseBackpackAssetAsync(choices);
+                    } finally {
+                        this.choosingBackpackAsset = false;
+                    }
+                    if (!selected) return;
+                    if (!isCurrentCapture() || this.parent.state.header?.id !== headerId
+                        || block.isDisposed() || block.workspace !== this.editor || !this.backpackAvailable(kind)) return;
+                    field = fields.find(candidate => candidate.name === selected);
+                    if (!field) throw new Error("The selected Backpack asset field is unavailable.");
+                }
+                capture = pxtblockly.captureBackpackAsset(field, this.blockInfo);
+            } else {
+                capture = pxtblockly.captureBackpackBlock(block);
+            }
+            const { code, blockText } = capture;
+            const requirements = getBackpackRequirements(code, this.blockInfo, pkg.mainPkg);
+            item = {
+                id: pxt.U.guidGen(), name: (capture.name || pxtblockly.getBlockText(block)).replace(/\s+/g, " ").trim().slice(0, 100) || lf("Snippet"),
+                kind,
+                versions: { target: pxt.appTarget.versions.target, pxt: pxt.appTarget.versions.pxt },
+                code, blockText, ...requirements, createdAt: Date.now(),
+                ...(kind === "code" ? await backpackPreviewAsync(block) : {})
+            };
+            if (!isCurrentCapture()) return;
+            backpack.validateBackpackItem(item);
+        } catch (error) {
+            if (!isCurrentCapture()) return;
+            await core.confirmAsync({ header: lf("Cannot save this snippet"),
+                body: backpackUserErrorMessage(error, lf("This block could not be saved to your backpack.")),
+                hideCancel: true, agreeLbl: lf("OK") });
+            return;
+        }
+        // Retain the captured item/ID for an explicit retry after a failed local save or upload.
+        while (isCurrentCapture()) {
+            try {
+                await backpack.saveBackpackItemAsync(item);
+                if (!isCurrentCapture()) return;
+                core.infoNotification(lf("Added {0} to Backpack.", item.name));
+                if (this.parent.state.header?.id === headerId) backpack.requestBackpackOpen(headerId, false, item.kind);
+                return;
+            } catch (error) {
+                if (!isCurrentCapture()) return;
+                const retry = await core.confirmAsync({ header: lf("Backpack was not saved"),
+                    body: backpackUserErrorMessage(error, lf("Could not save your backpack. Please try again.")),
+                    agreeLbl: lf("Retry") });
+                if (!retry) return;
+            }
+        }
+    }
+
+    private async importFromBackpackAsync(item: pxt.auth.BackpackItem, position?: backpack.BackpackImportPosition): Promise<boolean> {
+        if (!this.backpackAvailable(item.kind)) throw new BackpackUserError(lf("Open an editable Blocks project to add this snippet."));
+        const host = this.createSnippetHost();
+        return addBackpackToProjectAsync(item, { ...host, isCurrent: () => host.isCurrent()
+            && backpack.isBackpackEnabled() && (item.kind !== "asset" || backpack.isBackpackAssetsEnabled())
+            && (item.kind === "asset" || !this.parent.state.header?.tutorial && !this.parent.isTutorial()) }, position);
+    }
+
+    private createSnippetHost(): BackpackProjectHost {
+        const headerId = this.parent.state.header.id;
+        const signedIn = auth.loggedIn();
+        const userId = auth.userProfile()?.id;
+        const targetId = pxt.appTarget.id;
+        return {
+            headerId,
+            // Loading the same project is expected while adding extensions; changing accounts or projects is not.
+            isCurrent: () => auth.loggedIn() === signedIn && (!signedIn || auth.userProfile()?.id === userId)
+                && pxt.appTarget.id === targetId && this.parent.state.header?.id === headerId
+                && this.parent.isBlocksActive() && !pxt.shell.isReadOnly(),
+            getWorkspace: () => this.editor,
+            getBlocksInfo: () => this.blockInfo,
+            saveAsync: () => this.parent.saveProjectAsync(),
+            reloadAsync: async () => {
+                await this.parent.reloadHeaderAsync();
+                this.domUpdate();
+                if (this.loadingXmlPromise) await this.loadingXmlPromise;
+            }
+        };
+    }
+
     protected pasteCallback = (workspace: Blockly.Workspace, ev: Event) => {
         const data = getCopyData();
         if (!data?.data || !this.editor || !this.canPasteData(data)) return false;
@@ -2486,95 +2783,68 @@ export class Editor extends toolboxeditor.ToolboxEditor {
         // or confusing error about unsupported file types.
         ev.preventDefault();
 
-        this.pasteAsync(data, ev.type === "pointerdown" ? ev as PointerEvent : undefined);
+        void this.pasteAsync(data, ev.type === "pointerdown" ? ev as PointerEvent : undefined);
         return true;
     }
 
-    protected async pasteAsync(data: CopyDataEntry, ev?: PointerEvent) {
+    protected async pasteAsync(data: CopyDataEntry, ev?: PointerEvent): Promise<void> {
+        if (this.pasteInProgress || !this.editor || this.editor.isReadOnly() || !this.canPasteData(data)
+            || this.loadingXml || this.delayLoadXml) return;
         const copyData = data.data;
-        const copyWorkspace = this.editor;
-        const copyCoords = copyWorkspace.id === data.workspaceId ? data.coord : undefined;
+        const host = this.createSnippetHost();
+        const isCurrent = (): boolean => host.isCurrent() && this.canPasteData(data)
+            && !!this.editor && !this.editor.isReadOnly();
+        const pointer = ev && { x: ev.clientX, y: ev.clientY };
 
-        // this pasting code is adapted from Blockly/core/shortcut_items.ts
+        clearPasteHints(this.editor);
+
         const doPaste = () => {
-            const metricsManager = copyWorkspace.getMetricsManager();
-            const { left, top, width, height } = metricsManager
-                .getViewMetrics(true);
-            const viewportRect = new Blockly.utils.Rect(
-                top,
-                top + height,
-                left,
-                left + width
-            );
-
-            if (ev) {
-                // if we have a pointer event, then paste at that location
-                const injectionDivBBox = copyWorkspace.getInjectionDiv().getBoundingClientRect();
-                const pixelViewport = metricsManager.getViewMetrics();
-                const workspaceSvgOffset = metricsManager.getAbsoluteMetrics();
-
-                const offsetX = ((ev.clientX - injectionDivBBox.left - workspaceSvgOffset.left) / pixelViewport.width);
-                const offsetY = ((ev.clientY - injectionDivBBox.top - workspaceSvgOffset.top) / pixelViewport.height);
-
-                const contextMenuCoords = new Blockly.utils.Coordinate(left + offsetX * width, top + offsetY * height);
-
-                return !!Blockly.clipboard.paste(copyData, copyWorkspace, contextMenuCoords);
-            }
-
-            if (copyCoords && viewportRect.contains(copyCoords.x, copyCoords.y)) {
-                // If the original copyable is inside the viewport, let the paster
-                // determine position.
-                return !!Blockly.clipboard.paste(copyData, copyWorkspace);
-            }
-
-            // Otherwise, paste in the middle of the viewport.
-            const centerCoords = new Blockly.utils.Coordinate(
-                left + width / 2,
-                top + height / 2
-            );
-            return !!Blockly.clipboard.paste(copyData, copyWorkspace, centerCoords);
+            // Adding extensions can recreate the workspace. Resolve it only after reload.
+            const copyWorkspace = this.editor;
+            return !!pxtblockly.pasteClipboardData(copyData, copyWorkspace, {
+                originalPosition: copyWorkspace.id === data.workspaceId ? data.coord : undefined,
+                screenPosition: pointer
+            });
         };
 
-        if (data.version !== 1) {
-            await core.confirmAsync({
-                header: lf("Paste Error"),
-                body: lf("The code you are pasting comes from an incompatible version of the editor."),
-                hideCancel: true
-            });
-
-            return;
-        }
-
-        if (copyData.paster === Blockly.clipboard.BlockPaster.TYPE) {
-            const typeCounts: {[index: string]: number} = (copyData as any).typeCounts;
-
-            for (const blockType of Object.keys(typeCounts)) {
-                if (!Blockly.Blocks[blockType]) {
-                    await core.confirmAsync({
-                        header: lf("Paste Error"),
-                        body: lf("The code that you're trying to paste contains blocks that aren't available in the current project. If pasting from another project, make sure that you have installed all of the necessary extensions and try again."),
-                        hideCancel: true
-                    });
-
-                    return;
-                }
-            }
-        }
-
-        if (data.targetVersion !== pxt.appTarget.versions.target) {
-            const result = await core.confirmAsync({
-                header: lf("Paste Warning"),
-                body: lf("The code you're trying to paste is from a different version of Microsoft MakeCode. Pasting it may cause issues with your current project. Are you sure you want to continue?"),
-                agreeLbl: lf("Paste Anyway"),
-                agreeClass: "red"
-            });
-
-            if (result !== 1) {
+        this.pasteInProgress = true;
+        try {
+            if (!isCurrent()) return;
+            if (data.version !== 1) {
+                await core.confirmAsync({
+                    header: lf("Paste Error"),
+                    body: lf("The code you are pasting comes from an incompatible version of the editor."),
+                    hideCancel: true
+                });
                 return;
             }
-        }
 
-        doPaste();
+            if (data.targetVersion !== pxt.appTarget.versions.target) {
+                const result = await core.confirmAsync({
+                    header: lf("Paste Warning"),
+                    body: lf("The code you're trying to paste is from a different version of Microsoft MakeCode. Pasting it may cause issues with your current project. Are you sure you want to continue?"),
+                    agreeLbl: lf("Paste Anyway"),
+                    agreeClass: "red"
+                });
+                if (result !== 1 || !isCurrent()) return;
+            }
+
+            if (copyData.paster === Blockly.clipboard.BlockPaster.TYPE) {
+                const types = getBlockSnippetTypes([(copyData as Blockly.clipboard.BlockCopyData).blockState]);
+                if (!await ensureBlockSnippetAsync(data.requirements, types, { ...host, isCurrent })) return;
+            }
+            if (!isCurrent()) return;
+            doPaste();
+        } catch (error) {
+            if (!isCurrent()) return;
+            await core.confirmAsync({
+                header: lf("Paste Error"),
+                body: backpackUserErrorMessage(error, lf("The blocks could not be pasted. Please try again.")),
+                hideCancel: true, agreeLbl: lf("OK")
+            }).catch(pxt.reportException);
+        } finally {
+            this.pasteInProgress = false;
+        }
     }
 
     protected copyPrecondition = (scope: Blockly.ContextMenuRegistry.Scope) => {
@@ -2664,7 +2934,10 @@ function shouldEventHideFlyout(ev: Blockly.Events.Abstract) {
         ev.type === Blockly.Events.BLOCK_DRAG ||
         // Selected events are fired late when using 'T' to open the toolbox during a keyboard-driven block move.
         ev.type === Blockly.Events.SELECTED ||
-        ev.type === Blockly.Events.BLOCK_MOVE
+        ev.type === Blockly.Events.BLOCK_MOVE ||
+        // Prevent melody editor -> category click closing newly opened flyout.
+        ev.type === pxtblockly.FIELD_EDITOR_OPEN_EVENT_TYPE ||
+        (ev.type === Blockly.Events.BLOCK_CHANGE && (ev as Blockly.Events.BlockChange).element === "field")
     ) {
         return false;
     }
@@ -2698,25 +2971,50 @@ function resolveLocalizedMarkdown(url: string) {
     return undefined;
 }
 
+// Toast id constants match Blockly's internal hints.ts so the same toast slots
+// are reused — paste dismissing the toast via clearPasteHints works either way.
+const COPIED_HINT_ID = "copiedHint";
+const CUT_HINT_ID = "cutHint";
+
+function showCopiedHint(workspace: Blockly.WorkspaceSvg) {
+    showPasteAvailableHint(workspace, Blockly.Msg["KEYBOARD_NAV_COPIED_HINT"], COPIED_HINT_ID);
+}
+
+function showCutHint(workspace: Blockly.WorkspaceSvg) {
+    showPasteAvailableHint(workspace, Blockly.Msg["KEYBOARD_NAV_CUT_HINT"], CUT_HINT_ID);
+}
+
+function showPasteAvailableHint(workspace: Blockly.WorkspaceSvg, template: string, id: string) {
+    if (!template) return;
+    const pasteKey = getShortcutKeysShort(Blockly.ShortcutItems.names.PASTE);
+    if (!pasteKey) return;
+    Blockly.Toast.show(workspace, {
+        message: template.replace("%1", pasteKey),
+        duration: 7,
+        id,
+    });
+}
+
+function clearPasteHints(workspace: Blockly.WorkspaceSvg) {
+    Blockly.Toast.hide(workspace, COPIED_HINT_ID);
+    Blockly.Toast.hide(workspace, CUT_HINT_ID);
+}
+
 // adapted from Blockly/core/shortcut_items.ts
-function copy(workspace: Blockly.WorkspaceSvg, e: Event, _shortcut: Blockly.ShortcutRegistry.KeyboardShortcut, scope: Blockly.ContextMenuRegistry.Scope) {
+function copy(workspace: Blockly.WorkspaceSvg, e: Event, _shortcut: Blockly.ShortcutRegistry.KeyboardShortcut,
+    scope: Blockly.ContextMenuRegistry.Scope, blockInfo: pxtc.BlocksInfo): boolean {
     // Prevent the default copy behavior, which may beep or otherwise indicate
     // an error due to the lack of a selection.
     e.preventDefault();
-    workspace.hideChaff();
     const focused = scope.focusedNode;
+    if (!focused || !Blockly.isCopyable(focused)) return false;
 
-    // If copying a block in the flyout via the context menu, the workspace is the flyout,
-    // otherwise (using the keyboard shortcut) the workspace is the main workspace.
-    // If the workspace is the main workspace, calling hideChaff will close the flyout,
-    // so focus the main workspace after that happens.
-    if ((focused as Blockly.BlockSvg).isInFlyout && !workspace.isFlyout) {
-        Blockly.getFocusManager().focusTree(workspace);
+    // Don't hideChaff when copying from the flyout, so the flyout stays open.
+    if (!focused.workspace.isFlyout) {
+        workspace.hideChaff();
     }
 
-    if (!focused || !Blockly.isCopyable(focused)) return false;
-    const copyData = focused.toCopyData();
-
+    const copyData = focused instanceof Blockly.BlockSvg ? pxtblockly.copyBlock(focused) : focused.toCopyData();
     const copyWorkspace =
         focused.workspace instanceof Blockly.WorkspaceSvg
             ? focused.workspace
@@ -2725,77 +3023,102 @@ function copy(workspace: Blockly.WorkspaceSvg, e: Event, _shortcut: Blockly.Shor
         ? focused.getRelativeToSurfaceXY()
         : null;
 
-    if (copyData) {
-        saveCopyData(
-            copyData,
-            copyCoords,
-            copyWorkspace,
-            pkg.mainEditorPkg().header.id
-        );
+    const copied = !!copyData && saveCopyData(
+        copyData,
+        copyCoords,
+        copyWorkspace,
+        pkg.mainEditorPkg().header.id,
+        blockInfo
+    );
+    if (copied && e instanceof KeyboardEvent) {
+        showCopiedHint(workspace);
     }
 
-    return !!copyData;
+    return copied;
 }
 
 // adapted from Blockly/core/shortcut_items.ts
-function cut(workspace: Blockly.WorkspaceSvg, _e: Event, _shortcut: Blockly.ShortcutRegistry.KeyboardShortcut, scope: Blockly.ContextMenuRegistry.Scope) {
+function cut(workspace: Blockly.WorkspaceSvg, e: Event, _shortcut: Blockly.ShortcutRegistry.KeyboardShortcut,
+    scope: Blockly.ContextMenuRegistry.Scope, blockInfo: pxtc.BlocksInfo): boolean {
     const focused = scope.focusedNode;
+    let copied = false;
 
     if (focused instanceof Blockly.BlockSvg) {
-        const copyData = focused.toCopyData();
-        const copyWorkspace = workspace;
-        const copyCoords = focused.getRelativeToSurfaceXY();
-        saveCopyData(
+        e.preventDefault();
+        const copyData = pxtblockly.copyBlock(focused);
+        if (!saveCopyData(
             copyData,
-            copyCoords,
-            copyWorkspace,
-            pkg.mainEditorPkg().header.id
-        );
+            focused.getRelativeToSurfaceXY(),
+            workspace,
+            pkg.mainEditorPkg().header.id,
+            blockInfo
+        )) return false;
         if (!shouldDuplicateOnDrag(focused)) {
             focused.checkAndDelete();
         }
-        return true;
+        e.preventDefault();
+        copied = true;
     } else if (
         Blockly.isDeletable(focused) &&
         focused.isDeletable() &&
         Blockly.isCopyable(focused)
     ) {
+        e.preventDefault();
         const copyData = focused.toCopyData();
-        const copyWorkspace = workspace;
         const copyCoords = Blockly.isDraggable(focused)
             ? focused.getRelativeToSurfaceXY()
             : null;
-        saveCopyData(
+        if (!saveCopyData(
             copyData,
             copyCoords,
-            copyWorkspace,
-            pkg.mainEditorPkg().header.id
-        );
+            workspace,
+            pkg.mainEditorPkg().header.id,
+            blockInfo
+        )) return false;
         focused.dispose();
-        return true;
+        workspace.getAudioManager().play("delete");
+        e.preventDefault();
+        copied = true;
     }
-    return false;
+
+    if (copied && e instanceof KeyboardEvent) {
+        showCutHint(workspace);
+    }
+    return copied;
 }
 
 function saveCopyData(
     data: Blockly.ICopyData,
     coord: Blockly.utils.Coordinate,
     workspace: Blockly.Workspace,
-    headerId: string
-) {
-    const entry: CopyDataEntry = {
-        version: 1,
-        data,
-        coord,
-        workspaceId: workspace.id,
-        targetVersion: pxt.appTarget.versions.target,
-        headerId
-    };
-
-    pxt.storage.setLocal(
-        copyDataKey(),
-        JSON.stringify(entry)
-    );
+    headerId: string,
+    blockInfo: pxtc.BlocksInfo
+): boolean {
+    if (!data) return false;
+    try {
+        const entry: CopyDataEntry = {
+            version: 1,
+            data,
+            coord,
+            workspaceId: workspace.id,
+            targetVersion: pxt.appTarget.versions.target,
+            headerId
+        };
+        if (data.paster === Blockly.clipboard.BlockPaster.TYPE) {
+            if (!blockInfo) throw new BackpackUserError(lf("The blocks are still loading. Please try copying again."));
+            entry.requirements = getBlockSnippetRequirements([(data as Blockly.clipboard.BlockCopyData).blockState], blockInfo, pkg.mainPkg);
+        }
+        pxt.storage.setLocal(copyDataKey(), JSON.stringify(entry));
+        return true;
+    } catch (error) {
+        // A failed metadata capture or storage write must never delete cut blocks.
+        void core.confirmAsync({
+            header: lf("Copy Error"),
+            body: backpackUserErrorMessage(error, lf("The blocks could not be copied. Please try again.")),
+            hideCancel: true, agreeLbl: lf("OK")
+        }).catch(pxt.reportException);
+        return false;
+    }
 }
 
 function getCopyData(): CopyDataEntry | undefined {
@@ -2812,24 +3135,32 @@ function copyDataKey() {
 }
 
 function maybeCloneBlockForMove(workspace: Blockly.WorkspaceSvg) {
-    const block = workspace?.getCursor()?.getSourceBlock();
-
+    const block = Blockly.getFocusManager().getFocusedNode();
+    if (!(block instanceof Blockly.BlockSvg)) return;
     if (block && shouldDuplicateOnDrag(block)) {
+        // Open a group and deliberately leave it open: the keyboard mover's
+        // dragger adopts an already-open group (Dragger.onDragStart) so the
+        // clone and the subsequent move become a single undo step, and the
+        // dragger closes the group when the move ends.
         Blockly.Events.setGroup(true);
-        const xml = Blockly.Xml.blockToDom(block);
-        const clone = Blockly.Xml.domToBlock(xml as Element, workspace);
-        clone.setShadow(false);
-
-        const position = block.getRelativeToSurfaceXY();
-        const snapRadius = Blockly.config.snapRadius;
-
-        clone.moveBy(
-            position.x + snapRadius,
-            position.y + snapRadius,
-        );
-
-        Blockly.getFocusManager().focusNode(clone as Blockly.BlockSvg);
+        cloneDuplicateOnDragBlock(workspace, block);
     }
+}
+
+function cloneDuplicateOnDragBlock(workspace: Blockly.WorkspaceSvg, block: Blockly.BlockSvg): Blockly.BlockSvg {
+    const state = Blockly.serialization.blocks.save(block, { saveIds: false });
+    const clone = Blockly.serialization.blocks.append(state, workspace, { recordUndo: true }) as Blockly.BlockSvg;
+
+    const position = block.getRelativeToSurfaceXY();
+    const snapRadius = Blockly.config.snapRadius;
+
+    clone.moveBy(
+        position.x + snapRadius,
+        position.y + snapRadius,
+    );
+
+    Blockly.getFocusManager().focusNode(clone);
+    return clone;
 }
 
 function getBlockConfigXml(block: toolbox.BlockDefinition, blockConfig: pxt.tutorial.TutorialBlockConfig): Element | undefined {

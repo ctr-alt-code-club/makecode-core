@@ -8,6 +8,7 @@ import * as core from "./core";
 import * as auth from "./auth";
 import * as codecard from "./codecard"
 import * as carousel from "./carousel";
+import * as compiler from "./compiler";
 import { showAboutDialogAsync } from "./dialogs";
 import { fireClickOnEnter } from "./util";
 import { sendUpdateFeedbackTheme } from "../../react-common/components/controls/Feedback/FeedbackEventListener";
@@ -15,12 +16,24 @@ import { ThemeManager } from "../../react-common/components/theming/themeManager
 import { ShareLinkDialog } from "../../react-common/components/share/ShareLinkDialog";
 import { EditorToggle } from "../../react-common/components/controls/EditorToggle";
 import { syncFromCloud } from "./ctrl-alt-code-custom/syncFromCloud";
-
+import { Button } from "../../react-common/components/controls/Button";
+import { Input } from "../../react-common/components/controls/Input";
+import { Link } from "../../react-common/components/controls/Link";
 
 import IProjectView = pxt.editor.IProjectView;
 import ISettingsProps = pxt.editor.ISettingsProps;
 import UserInfo = pxt.editor.UserInfo;
 import { Dropdown, DropdownItem } from "../../react-common/components/controls/Dropdown";
+import { MenuDropdown, MenuItem } from "../../react-common/components/controls/MenuDropdown";
+import {
+    filterHomeSearchCards,
+    getAvailableHomeSearchFilters,
+    getHomeSearchFilterOptionCounts,
+    hasActiveHomeSearchFilters,
+    HomeSearchFilterDefinition,
+    HomeSearchFilterOptionCounts,
+    HomeSearchFilterSelection,
+} from "./homeSearchFilters";
 
 
 // This Component overrides shouldComponentUpdate, be sure to update that if the state is updated
@@ -28,9 +41,86 @@ interface ProjectsState {
     visible?: boolean;
     selectedCategory?: string;
     selectedIndex?: number;
+    searchMode?: boolean;
+    searchQuery?: string;
+    searchCandidates?: SearchCard[];
+    searchResults?: SearchCard[];
+    searchFilters?: HomeSearchFilterSelection;
+}
+
+const SEARCH_CATEGORY = "__search__";
+type SearchCard = pxt.CodeCard & { projectHeader?: pxt.workspace.Header };
+interface SearchEntry {
+    id: string;
+    name: string;
+    description?: string;
+    tags?: string;
+    searchTerms?: string;
+}
+interface SearchGallerySource {
+    path: string;
+    result?: pxt.gallery.Gallery[] | Error;
+}
+interface SearchEntrySources {
+    language: string;
+    galleries: SearchGallerySource[];
+    headers: pxt.workspace.Header[];
+}
+interface SearchEntries {
+    cards: SearchCard[];
+    entries: SearchEntry[];
+    cardMap: pxt.Map<SearchCard>;
+}
+
+const EMPTY_SEARCH_CARDS: SearchCard[] = [];
+const EMPTY_SEARCH_FILTERS: HomeSearchFilterSelection = {};
+const EMPTY_SEARCH_FILTER_COUNTS: HomeSearchFilterOptionCounts = {};
+const EMPTY_PROJECT_HEADERS: pxt.workspace.Header[] = [];
+
+function haveSameSearchEntrySources(left: SearchEntrySources, right: SearchEntrySources): boolean {
+    return left.language === right.language
+        && left.headers === right.headers
+        && left.galleries.length === right.galleries.length
+        && left.galleries.every((source, index) =>
+            source.path === right.galleries[index].path
+            && source.result === right.galleries[index].result);
+}
+
+function focusCard(card?: HTMLElement) {
+    if (card) card.focus();
+}
+
+function shouldRestoreFocusAfterClose(e: React.MouseEvent<HTMLElement>) {
+    return e.detail === 0;
+}
+
+function getPreviousSiblingCard(element: HTMLElement): HTMLElement | undefined {
+    const detailView = element.closest(".detailview");
+    const sourceCard = detailView?.previousElementSibling;
+    return sourceCard instanceof HTMLElement ? sourceCard : undefined;
+}
+
+function getProjectDescriptionFromConfig(configText: string): string {
+    const config = pxt.Util.jsonTryParse(configText) as pxt.PackageConfig;
+    const description = config?.description?.trim();
+    return description || undefined;
 }
 
 export class Projects extends auth.Component<ISettingsProps, ProjectsState> {
+    protected searchRequestId = 0;
+    protected searchButton: HTMLElement;
+    protected restoreSearchButtonFocusAfterClose = false;
+    private searchEntriesCache: { sources: SearchEntrySources; result: SearchEntries; };
+    private availableSearchFiltersCache: {
+        cards: SearchCard[];
+        language: string;
+        result: HomeSearchFilterDefinition[];
+    };
+    private searchFilterOptionCountsCache: {
+        cards: SearchCard[];
+        filters: HomeSearchFilterSelection;
+        result: HomeSearchFilterOptionCounts;
+    };
 
     constructor(props: ISettingsProps) {
         super(props)
@@ -46,15 +136,27 @@ export class Projects extends auth.Component<ISettingsProps, ProjectsState> {
         this.cloudSync = this.cloudSync.bind(this)
         this.showScriptManager = this.showScriptManager.bind(this);
         this.setSelected = this.setSelected.bind(this);
+        this.openSearch = this.openSearch.bind(this);
+        this.closeSearch = this.closeSearch.bind(this);
+        this.handleCloseSearchButtonKeydown = this.handleCloseSearchButtonKeydown.bind(this);
+        this.handleSearchButtonRef = this.handleSearchButtonRef.bind(this);
+        this.closeSearchDetail = this.closeSearchDetail.bind(this);
+        this.handleSearchCardClick = this.handleSearchCardClick.bind(this);
+        this.handleSearchDetailClick = this.handleSearchDetailClick.bind(this);
     }
 
     shouldComponentUpdate(nextProps: ISettingsProps, nextState: ProjectsState, nextContext: any): boolean {
         return this.state.visible != nextState.visible
             || this.state.selectedCategory != nextState.selectedCategory
-            || this.state.selectedIndex != nextState.selectedIndex;
+            || this.state.selectedIndex != nextState.selectedIndex
+            || this.state.searchMode != nextState.searchMode
+            || this.state.searchQuery != nextState.searchQuery
+            || this.state.searchCandidates != nextState.searchCandidates
+            || this.state.searchResults != nextState.searchResults
+            || this.state.searchFilters != nextState.searchFilters;
     }
 
-    setSelected(category: string, index: number) {
+    setSelected(category: string, index?: number) {
         if (index == undefined || this.state.selectedCategory == category && this.state.selectedIndex == index) {
             this.setState({ selectedCategory: undefined, selectedIndex: undefined });
         } else {
@@ -74,6 +176,378 @@ export class Projects extends auth.Component<ISettingsProps, ProjectsState> {
             let domNode = (activeCarousel as ProjectsCarousel).getCarouselDOM() as Element;
             this.scrollElementIntoViewIfNeeded(domNode);
         }
+    }
+
+    private getHomeGalleries(): pxt.Map<string | pxt.GalleryProps> {
+        const targetConfig = this.getData("target-config:") as pxt.TargetConfig;
+        const lang = pxt.Util.userLanguage();
+        let galleries: pxt.Map<string | pxt.GalleryProps> = {};
+        if (targetConfig && targetConfig.localizedGalleries && targetConfig.localizedGalleries[lang])
+            pxt.Util.jsonCopyFrom(galleries, targetConfig.localizedGalleries[lang]);
+        if (targetConfig && targetConfig.galleries)
+            pxt.Util.jsonCopyFrom(galleries, targetConfig.galleries);
+        return galleries;
+    }
+
+    private getSearchGalleries(): pxt.Map<string | pxt.GalleryProps> {
+        const targetConfig = this.getData("target-config:") as pxt.TargetConfig;
+        const galleries = this.getHomeGalleries();
+        if (targetConfig?.searchGalleries)
+            pxt.Util.jsonCopyFrom(galleries, targetConfig.searchGalleries);
+        return galleries;
+    }
+
+    private getSearchEntrySources(): SearchEntrySources {
+        const galleries = this.getSearchGalleries();
+        const gallerySources: SearchGallerySource[] = [];
+
+        Object.keys(galleries).forEach(galleryName => {
+            const galProps = galleries[galleryName] as pxt.GalleryProps | string;
+            const path = typeof galProps === "string" ? galProps : galProps.url;
+            if (!path) return;
+
+            gallerySources.push({
+                path,
+                result: this.getData(`gallery:${encodeURIComponent(path)}`) as pxt.gallery.Gallery[] | Error
+            });
+        });
+
+        return {
+            language: pxt.Util.userLanguage(),
+            galleries: gallerySources,
+            headers: (this.getData("headers:") as pxt.workspace.Header[]) || EMPTY_PROJECT_HEADERS,
+        };
+    }
+
+    private collectGallerySearchEntries(sources: SearchGallerySource[]): SearchEntries {
+        const cards: SearchCard[] = [];
+        const entries: SearchEntry[] = [];
+        const cardMap: pxt.Map<SearchCard> = {};
+        const seen = new Set<string>();
+        const localizedTerms = (terms?: string[]) => Array.isArray(terms) ? terms.map(term => {
+            const translated = pxt.Util.rlf(term);
+            return translated === term ? term : `${term} ${translated}`;
+        }).join(" ") : "";
+
+        sources.forEach(source => {
+            const res = source.result;
+            if (!res || res instanceof Error) return;
+
+            res.forEach(gal => gal.cards?.forEach(card => {
+                if (card.hideFromSearch) return;
+
+                const key = (card.url || card.name || "") + (card.cardType || "");
+                if (seen.has(key)) return;
+                seen.add(key);
+                cards.push(card);
+                cardMap[key] = card;
+                entries.push({
+                    id: key,
+                    name: card.name || "",
+                    description: card.description || "",
+                    tags: localizedTerms(card.tags),
+                    searchTerms: localizedTerms(card.searchTerms)
+                });
+            }));
+        });
+
+        return { cards, entries, cardMap };
+    }
+
+    private getLocalProjectHeaders(headers: pxt.workspace.Header[]): pxt.workspace.Header[] {
+        return headers.filter(h => !pxt.tutorial.shouldFilterProject(h.tutorial?.metadata));
+    }
+
+    private projectHeaderToSearchCard(header: pxt.workspace.Header): SearchCard {
+        const tutorialStep =
+            header.tutorial ? header.tutorial.tutorialStep
+                : header.tutorialCompleted ? header.tutorialCompleted.steps - 1
+                    : undefined;
+        const tutorialLength =
+            header.tutorial ? header.tutorial.tutorialStepInfo.length
+                : header.tutorialCompleted ? header.tutorialCompleted.steps
+                    : undefined;
+        const ghid = pxt.github.parseRepoId(header.githubId);
+
+        return {
+            projectHeader: header,
+            cardType: "file",
+            editor: header.editor === pxt.BLOCKS_PROJECT_NAME ? "blocks"
+                : header.editor === pxt.PYTHON_PROJECT_NAME ? "py"
+                    : header.editor === pxt.JAVASCRIPT_PROJECT_NAME ? "js"
+                        : undefined,
+            name: (ghid && pxt.github.join(ghid.project, ghid.fileName)) || header.name,
+            time: header.modificationTime,
+            tutorialStep,
+            tutorialLength,
+            projectId: header.id
+        };
+    }
+
+    private collectSearchEntries(sources: SearchEntrySources): SearchEntries {
+        const { cards, entries, cardMap } = this.collectGallerySearchEntries(sources.galleries);
+        const seen = new Set(Object.keys(cardMap));
+
+        this.getLocalProjectHeaders(sources.headers).forEach(header => {
+            const key = `project:${header.id}`;
+            if (seen.has(key)) return;
+            seen.add(key);
+
+            const card = this.projectHeaderToSearchCard(header);
+            const ghid = pxt.github.parseRepoId(header.githubId);
+            const searchTerms = [
+                header.name,
+                ghid?.project,
+                ghid?.fileName,
+                header.githubId,
+                header.editor
+            ].filter(term => !!term).join(" ");
+
+            cards.push(card);
+            cardMap[key] = card;
+            entries.push({
+                id: key,
+                name: card.name || "",
+                description: "",
+                tags: "",
+                searchTerms
+            });
+        });
+
+        return { cards, entries, cardMap };
+    }
+
+    private getSearchEntries(): SearchEntries {
+        const sources = this.getSearchEntrySources();
+        if (this.searchEntriesCache && haveSameSearchEntrySources(this.searchEntriesCache.sources, sources))
+            return this.searchEntriesCache.result;
+
+        const result = this.collectSearchEntries(sources);
+        this.searchEntriesCache = { sources, result };
+        return result;
+    }
+
+    private getAvailableSearchFilters(cards: SearchCard[]): HomeSearchFilterDefinition[] {
+        const language = pxt.Util.userLanguage();
+        if (this.availableSearchFiltersCache?.cards === cards
+            && this.availableSearchFiltersCache.language === language)
+            return this.availableSearchFiltersCache.result;
+
+        const result = getAvailableHomeSearchFilters(cards);
+        this.availableSearchFiltersCache = { cards, language, result };
+        return result;
+    }
+
+    private getSearchFilterOptionCounts(
+        cards: SearchCard[],
+        filters: HomeSearchFilterSelection
+    ): HomeSearchFilterOptionCounts {
+        if (this.searchFilterOptionCountsCache?.cards === cards
+            && this.searchFilterOptionCountsCache.filters === filters)
+            return this.searchFilterOptionCountsCache.result;
+
+        const result = getHomeSearchFilterOptionCounts(cards, filters);
+        this.searchFilterOptionCountsCache = { cards, filters, result };
+        return result;
+    }
+
+    private runSearch(query: string, filters = this.state.searchFilters || {}) {
+        const normalized = (query || "").trim();
+        const requestId = ++this.searchRequestId;
+        const hasFilters = hasActiveHomeSearchFilters(filters);
+
+        if (!normalized && !hasFilters) {
+            const resetCategory = this.state.selectedCategory === SEARCH_CATEGORY ? undefined : this.state.selectedCategory;
+            const resetIndex = this.state.selectedCategory === SEARCH_CATEGORY ? undefined : this.state.selectedIndex;
+            compiler.homeSearchClear();
+            this.setState({ searchCandidates: undefined, searchResults: undefined, selectedCategory: resetCategory, selectedIndex: resetIndex });
+            return;
+        }
+
+        const { cards, entries, cardMap } = this.getSearchEntries();
+        if (!entries.length) {
+            this.setState({ searchCandidates: [], searchResults: [] });
+            return;
+        }
+
+        if (!normalized) {
+            this.setState({
+                searchCandidates: undefined,
+                searchResults: filterHomeSearchCards(cards, filters),
+                selectedCategory: SEARCH_CATEGORY,
+                selectedIndex: undefined
+            });
+            return;
+        }
+
+        compiler.homeSearchAsync({ term: normalized, entries })
+            .then(results => {
+                if (requestId !== this.searchRequestId) return;
+
+                const candidates = results
+                    .map(result => cardMap[result.id])
+                    .filter(card => !!card);
+                const matches = filterHomeSearchCards(candidates, filters);
+
+                this.setState({
+                    searchCandidates: candidates,
+                    searchResults: matches,
+                    selectedCategory: SEARCH_CATEGORY,
+                    selectedIndex: undefined
+                });
+            })
+            .catch(e => {
+                if (requestId !== this.searchRequestId) return;
+                pxt.reportException(e);
+                this.setState({
+                    searchCandidates: [],
+                    searchResults: [],
+                    selectedCategory: SEARCH_CATEGORY,
+                    selectedIndex: undefined
+                });
+            });
+    }
+
+    public setSearchQuery(query: string) {
+        this.setState({ searchQuery: query, searchCandidates: undefined });
+        this.runSearch(query);
+    }
+
+    private setSearchFilter(filterId: string, optionId: string, selected: boolean) {
+        const searchFilters = { ...(this.state.searchFilters || {}) };
+        const values = (searchFilters[filterId] || []).filter(value => value !== optionId);
+        if (selected) values.push(optionId);
+
+        if (values.length) searchFilters[filterId] = values;
+        else delete searchFilters[filterId];
+
+        this.setState({ searchFilters });
+        this.runSearch(this.state.searchQuery || "", searchFilters);
+    }
+
+    private clearSearchFilters = () => {
+        const searchFilters = {};
+        this.setState({ searchFilters }, () => {
+            const filterButton = document.querySelector(".projectsdialog .home-search-filter > .menu-button") as HTMLElement;
+            (filterButton || document.getElementById("homescreen-search"))?.focus();
+        });
+        this.runSearch(this.state.searchQuery || "", searchFilters);
+    }
+
+    private renderSearchFilter(definition: HomeSearchFilterDefinition, optionCounts: pxt.Map<number>) {
+        const selectedValues = this.state.searchFilters?.[definition.id] || [];
+        const selectedCount = selectedValues.length;
+        const label = selectedCount ? lf("{0} ({1})", definition.label, selectedCount) : definition.label;
+        const ariaLabel = selectedCount
+            ? lf("{0} filter, {1} selected", definition.label, selectedCount)
+            : lf("{0} filter", definition.label);
+        const items: MenuItem[] = definition.options.map(option => ({
+            role: "menuitemcheckbox",
+            label: lf("{0} ({1})", option.label, optionCounts[option.id] || 0),
+            isChecked: selectedValues.indexOf(option.id) !== -1,
+            onChange: selected => this.setSearchFilter(definition.id, option.id, selected),
+        }));
+
+        return <MenuDropdown
+            key={definition.id}
+            id={`home-search-filter-${definition.id}`}
+            className="home-search-filter"
+            label={label}
+            title={ariaLabel}
+            ariaLabel={ariaLabel}
+            showChevron={true}
+            items={items}
+            keepOpenOnCheckboxChange={true}
+        />;
+    }
+
+    public getSearchQuery() {
+        return this.state.searchQuery || "";
+    }
+
+    private warmSearchIndex() {
+        const { entries } = this.getSearchEntries();
+        if (!entries.length) return;
+
+        // warm search index so that users get instant results when they start typing
+        compiler.homeSearchAsync({ term: "", entries })
+            .catch(() => { });
+    }
+
+    private openSearch() {
+        pxt.tickEvent("projects.searchmode.open", undefined, { interactiveConsent: true });
+        this.warmSearchIndex();
+        this.setState({
+            searchMode: true,
+            searchFilters: {},
+            selectedCategory: this.state.selectedCategory === SEARCH_CATEGORY ? undefined : this.state.selectedCategory,
+            selectedIndex: this.state.selectedCategory === SEARCH_CATEGORY ? undefined : this.state.selectedIndex,
+        });
+    }
+
+    private closeSearch() {
+        const restoreFocus = this.restoreSearchButtonFocusAfterClose;
+        this.restoreSearchButtonFocusAfterClose = false;
+
+        pxt.tickEvent("projects.searchmode.close", undefined, { interactiveConsent: true });
+        this.searchRequestId++;
+        compiler.homeSearchClear();
+        this.setState({
+            searchMode: false,
+            searchQuery: "",
+            searchCandidates: undefined,
+            searchResults: undefined,
+            searchFilters: undefined,
+            selectedCategory: undefined,
+            selectedIndex: undefined,
+        }, () => {
+            if (restoreFocus) this.searchButton?.focus();
+        });
+    }
+
+    private handleCloseSearchButtonKeydown(e: React.KeyboardEvent<HTMLElement>) {
+        const charCode = (typeof e.which == "number") ? e.which : e.keyCode;
+        if (charCode === 13 || charCode === 32) this.restoreSearchButtonFocusAfterClose = true;
+        fireClickOnEnter(e);
+    }
+
+    private handleSearchButtonRef(ref: HTMLElement) {
+        this.searchButton = ref;
+    }
+
+    private closeSearchDetail(e: React.MouseEvent<HTMLElement>) {
+        const sourceCard = getPreviousSiblingCard(e.currentTarget);
+        this.setSelected(SEARCH_CATEGORY, undefined);
+        if (shouldRestoreFocusAfterClose(e)) focusCard(sourceCard);
+    }
+
+    private handleSearchCardClick(e: any, scr: SearchCard, index?: number) {
+        const header = scr.projectHeader;
+        if (header) {
+            this.chgHeader(header);
+            return;
+        }
+
+        if (index == undefined) {
+            this.chgGallery(scr);
+            return;
+        }
+        this.setSelected(SEARCH_CATEGORY, index);
+    }
+
+    private handleSearchDetailClick(scr: SearchCard, action?: pxt.CodeCardAction) {
+        const header = scr.projectHeader;
+        if (header && !action) {
+            this.chgHeader(header);
+            return;
+        }
+
+        this.chgGallery(scr, action);
+    }
+
+    private getLocalProjectDescription(header: pxt.workspace.Header): string {
+        const configText = this.getData(`text:${header.id}/${pxt.CONFIG_NAME}`) as string;
+        return getProjectDescriptionFromConfig(configText);
     }
 
     scrollElementIntoViewIfNeeded(domNode: Element) {
@@ -135,14 +609,59 @@ export class Projects extends auth.Component<ISettingsProps, ProjectsState> {
 
         const targetTheme = pxt.appTarget.appTheme;
         const { scriptManager } = targetTheme;
-        const targetConfig = this.getData("target-config:") as pxt.TargetConfig;
-        const lang = pxt.Util.userLanguage();
-        // collect localized and unlocalized galleries
-        let galleries: pxt.Map<string | pxt.GalleryProps> = {};
-        if (targetConfig && targetConfig.localizedGalleries && targetConfig.localizedGalleries[lang])
-            pxt.Util.jsonCopyFrom(galleries, targetConfig.localizedGalleries[lang]);
-        if (targetConfig && targetConfig.galleries)
-            pxt.Util.jsonCopyFrom(galleries, targetConfig.galleries);
+        const galleries = this.getHomeGalleries();
+        const searchMode = !!this.state.searchMode;
+        const searchQuery = this.state.searchQuery || "";
+        const searchFilters = this.state.searchFilters || EMPTY_SEARCH_FILTERS;
+        const hasSearchFilters = hasActiveHomeSearchFilters(searchFilters);
+        const hasSearchCriteria = !!searchQuery.trim() || hasSearchFilters;
+        const searchResults = this.state.searchResults || [];
+        const allSearchCards = searchMode
+            ? this.getSearchEntries().cards
+            : EMPTY_SEARCH_CARDS;
+        const availableSearchFilters = searchMode
+            ? this.getAvailableSearchFilters(allSearchCards)
+            : [];
+        const searchFilterCandidates = searchQuery.trim()
+            ? this.state.searchCandidates || EMPTY_SEARCH_CARDS
+            : allSearchCards;
+        const searchFilterOptionCounts = searchMode
+            ? this.getSearchFilterOptionCounts(searchFilterCandidates, searchFilters)
+            : EMPTY_SEARCH_FILTER_COUNTS;
+        const searchSelectedIndex = this.state.selectedCategory === SEARCH_CATEGORY ? this.state.selectedIndex : undefined;
+        const selectedSearchCard = searchSelectedIndex !== undefined ? searchResults[searchSelectedIndex] : undefined;
+        const selectedSearchProjectHeader = selectedSearchCard?.projectHeader;
+        const selectedSearchDescription = selectedSearchProjectHeader
+            ? this.getLocalProjectDescription(selectedSearchProjectHeader) || selectedSearchCard?.description
+            : selectedSearchCard?.description;
+        const canImport = !!(pxt.appTarget.compile || (pxt.appTarget.cloud && pxt.appTarget.cloud.sharing && pxt.appTarget.cloud.importing)) && !searchMode;
+        const searchResultsContent = hasSearchCriteria
+            ? searchResults.length
+                ? searchResults.map((scr, index) =>
+                    <React.Fragment key={`search-${scr.youTubeId || scr.name || scr.url}-${index}`}>
+                        <ProjectsCodeCard
+                            className={`${scr.projectHeader ? "" : "example"} ${searchSelectedIndex === index ? "selected" : ""}`.trim()}
+                            { ...scr }
+                            description="" // the description would show up below the card in the view; remove it, shows up in details.
+                            scr={scr.projectHeader || scr} index={index}
+                            onCardClick={this.handleSearchCardClick}
+                            selected={!scr.directOpen ? searchSelectedIndex === index : undefined}
+                        />
+                        {selectedSearchCard && searchSelectedIndex === index && <div ref="searchDetailView" className="detailview search-detailview">
+                            <ProjectsDetail parent={this.props.parent}
+                                { ...selectedSearchCard }
+                                name={selectedSearchCard.name}
+                                cardType={selectedSearchCard.cardType}
+                                key={'detailsearch' + selectedSearchCard.name}
+                                description={selectedSearchDescription}
+                                scr={selectedSearchCard}
+                                onClick={this.handleSearchDetailClick}
+                            />
+                            <sui.CloseButton onClick={this.closeSearchDetail} />
+                        </div>}
+                    </React.Fragment>)
+                : <p className="ui grey inverted segment">{lf("No search results found.")}</p>
+            : null;
 
         // lf("Make")
         // lf("Code")
@@ -155,73 +674,147 @@ export class Projects extends auth.Component<ISettingsProps, ProjectsState> {
         ]);
 
         return <div ref="homeContainer" className={tabClasses} role="main">
-            <HeroBanner parent={this.props.parent} />
             <h1 className="accessible-hidden">{lf("MakeCode Home")}</h1>
-            <div key={`mystuff_gallerysegment`} className="ui segment gallerysegment mystuff-segment" role="region" aria-label={lf("My Projects")}>
+            <HeroBanner parent={this.props.parent} />
+            <div key={`mystuff_gallerysegment`} className={sui.cx(["ui segment gallerysegment mystuff-segment", searchMode && "search-mode"])} role="region" aria-label={searchMode ? lf("Search home content") : lf("My Projects")}>
                 <div className="ui heading">
-                    <div className="column" style={{ zIndex: 1 }}
-                        onClick={scriptManager && this.showScriptManager} onKeyDown={scriptManager && fireClickOnEnter}
-                    >
-                        {scriptManager ? <h2 className="ui header myproject-header">
-                            {lf("My Projects")}
-                            <span className="view-all-button" tabIndex={0} title={lf("View all projects")} role="button">
-                                {lf("View All")}
-                            </span>
-                        </h2> : <h2 className="ui header">{lf("My Projects")}</h2>}
+                    <div className="column gallery-heading-column">
+                        {searchMode ?
+                            <Button
+                                key="go-back"
+                                leftIcon="icon chevron left"
+                                className="go-back-btn neutral large button"
+                                label={lf("Go Back")}
+                                title={lf("Go back")}
+                                onClick={this.closeSearch}
+                                onKeydown={this.handleCloseSearchButtonKeydown}
+                            />
+                            : scriptManager ? <h2 className="ui header myproject-header"
+                                onClick={this.showScriptManager}
+                                onKeyDown={fireClickOnEnter}
+                            >
+                                {lf("My Projects")}
+                                <span className="view-all-button" tabIndex={0} title={lf("View all projects")} role="button">
+                                    {lf("View All")}
+                                </span>
+                            </h2> : <h2 className="ui header">{lf("My Projects")}</h2>}
                     </div>
-                    <div className="column right aligned" style={{ zIndex: 1 }}>
-                        {pxt.appTarget.compile || (pxt.appTarget.cloud && pxt.appTarget.cloud.sharing && pxt.appTarget.cloud.importing) ?
-                            <sui.Button key="import" icon="upload" className="import-dialog-btn neutral" textClass="landscape only" text={lf("Import")} title={lf("Import a project")} onClick={this.importProject} /> : undefined}
-                        {pxt.appTarget.compile || (pxt.appTarget.cloud && pxt.appTarget.cloud.sharing && pxt.appTarget.cloud.importing) ?
-                            <sui.Button key="cloud-sync" icon="download" className="cloud-sync-btn neutral" textClass="landscape only" text={lf("Cloud Sync")} title={lf("Cloud Sync Files")} onClick={this.cloudSync} /> : undefined}
+                    {searchMode && <h2 className="ui header search-mode-title">{lf("Search")}</h2>}
+                    <div className="column right aligned gallery-actions">
+                        {!searchMode &&
+                            <Button
+                                key="search"
+                                leftIcon="icon search"
+                                className="home-search-btn neutral large button"
+                                label={lf("Search")}
+                                labelClassName="landscape only"
+                                title={lf("Search home content")}
+                                onClick={this.openSearch}
+                                buttonRef={this.handleSearchButtonRef}
+                            />}
+                        {canImport ?
+                            <Button
+                                key="import"
+                                leftIcon="icon upload"
+                                className="import-dialog-btn neutral large button"
+                                labelClassName="landscape only"
+                                label={lf("Import")}
+                                title={lf("Import a project")}
+                                onClick={this.importProject}
+                            /> : undefined}
+                        {canImport ?
+                            <Button
+                                key="cloud-sync"
+                                leftIcon="icon download"
+                                className="cloud-sync-btn neutral large button"
+                                labelClassName="landscape only"
+                                label={lf("Cloud Sync")}
+                                title={lf("Cloud Sync Files")}
+                                onClick={this.cloudSync}
+                            /> : undefined}
                     </div>
                 </div>
-                <div className="content">
-                    <ProjectsCarousel key={`mystuff_carousel`} parent={this.props.parent} name={'recent'} onClick={this.chgHeader} />
-                </div>
-            </div>
-            {Object.keys(galleries)
-                .filter(galleryName => {
-                    // hide galleries that are part of an experiment and that experiment is
-                    // not enabled
-                    const galProps = galleries[galleryName] as pxt.GalleryProps | string
-                    if (typeof galProps === "string")
-                        return true
-                    // filter categories by experiment
-                    const exp = galProps.experimentName;
-                    if (exp && !(pxt.appTarget.appTheme as any)[exp])
-                        return false; // experiment not enabled
-                    const locales = galProps.locales;
-                    if (locales && locales.indexOf(pxt.Util.userLanguage()) < 0)
-                        return false; // locale not supported
-                    // test if blocked
-                    const testUrl = galProps.testUrl || (!!galProps.youTube && "https://www.youtube.com/favicon.ico");
-                    if (testUrl) {
-                        const ping = this.getData(`ping:${testUrl.replace('@random@', Math.random().toString())}`);
-                        if (ping !== true) // still loading or can't ping
-                            return false;
-                    }
-                    // show the gallery
-                    return true;
-                })
-                .map(galleryName => {
-                    const galProps = galleries[galleryName] as pxt.GalleryProps | string
-                    const url = typeof galProps === "string" ? galProps : galProps.url
-                    const shuffle: pxt.GalleryShuffle = typeof galProps === "string" ? undefined : galProps.shuffle;
-                    return <div key={`${galleryName}_gallerysegment`} className="ui segment gallerysegment" role="region" aria-label={pxt.Util.rlf(galleryName)}>
-                        <h2 className="ui header heading">{pxt.Util.rlf(galleryName)} </h2>
-                        <div className="content">
-                            <ProjectsCarousel ref={`${selectedCategory == galleryName ? 'activeCarousel' : ''}`}
-                                key={`${galleryName}_carousel`} parent={this.props.parent}
-                                name={galleryName}
-                                path={url}
-                                onClick={this.chgGallery} setSelected={this.setSelected}
-                                shuffle={shuffle}
-                                selectedIndex={selectedCategory == galleryName ? selectedIndex : undefined} />
+                {searchMode && <div className="content homescreen-search-box" role="search">
+                    <label className="accessible-hidden" htmlFor="homescreen-search">{lf("Search home content")}</label>
+                    <Input
+                        id="homescreen-search"
+                        className="ui fluid search-input"
+                        groupClassName="icon input search-input"
+                        type="text"
+                        placeholder={lf("Search tutorials, examples, projects")}
+                        initialValue={searchQuery}
+                        onChange={query => this.setSearchQuery(query)}
+                        autoFocus={true}
+                        icon="search icon"
+                        ariaLabel={lf("Search tutorials, examples, and projects")}
+                    />
+                    {!!availableSearchFilters.length && <div className="home-search-filters" role="group" aria-label={lf("Filter search results")}>
+                        <span className="home-search-filters-label">{lf("Filter by")}</span>
+                        <div className="home-search-filter-menus">
+                            {availableSearchFilters.map(definition =>
+                                this.renderSearchFilter(definition, searchFilterOptionCounts[definition.id]))}
                         </div>
-                    </div>
-                }
-                )}
+                        {hasSearchFilters && <Button
+                            className="home-search-clear-filters neutral button"
+                            label={lf("Clear filters")}
+                            title={lf("Clear all search filters")}
+                            onClick={this.clearSearchFilters}
+                        />}
+                    </div>}
+                </div>}
+                {!searchMode && <div className="content">
+                    <ProjectsCarousel key={`mystuff_carousel`} parent={this.props.parent} name={'recent'} onClick={this.chgHeader} />
+                </div>}
+            </div>
+            {searchMode && <div key={`search_gallerysegment`} className="ui segment gallerysegment search-segment" role="region" aria-label={lf("Search results")}>
+                <div className="content search-results-grid">
+                    {searchResultsContent}
+                </div>
+            </div>}
+            {!searchMode && <>
+                {Object.keys(galleries)
+                    .filter(galleryName => {
+                        // hide galleries that are part of an experiment and that experiment is
+                        // not enabled
+                        const galProps = galleries[galleryName] as pxt.GalleryProps | string
+                        if (typeof galProps === "string")
+                            return true
+                        // filter categories by experiment
+                        const exp = galProps.experimentName;
+                        if (exp && !(pxt.appTarget.appTheme as any)[exp])
+                            return false; // experiment not enabled
+                        const locales = galProps.locales;
+                        if (locales && locales.indexOf(pxt.Util.userLanguage()) < 0)
+                            return false; // locale not supported
+                        // test if blocked
+                        const testUrl = galProps.testUrl || (!!galProps.youTube && "https://www.youtube.com/favicon.ico");
+                        if (testUrl) {
+                            const ping = this.getData(`ping:${testUrl.replace('@random@', Math.random().toString())}`);
+                            if (ping !== true) // still loading or can't ping
+                                return false;
+                        }
+                        // show the gallery
+                        return true;
+                    })
+                    .map(galleryName => {
+                        const galProps = galleries[galleryName] as pxt.GalleryProps | string
+                        const url = typeof galProps === "string" ? galProps : galProps.url
+                        const shuffle: pxt.GalleryShuffle = typeof galProps === "string" ? undefined : galProps.shuffle;
+                        return <div key={`${galleryName}_gallerysegment`} className="ui segment gallerysegment" role="region" aria-label={pxt.Util.rlf(galleryName)}>
+                            <h2 className="ui header heading">{pxt.Util.rlf(galleryName)} </h2>
+                            <div className="content">
+                                <ProjectsCarousel ref={`${selectedCategory == galleryName ? 'activeCarousel' : ''}`}
+                                    key={`${galleryName}_carousel`} parent={this.props.parent}
+                                    name={galleryName}
+                                    path={url}
+                                    onClick={this.chgGallery} setSelected={this.setSelected}
+                                    shuffle={shuffle}
+                                    selectedIndex={selectedCategory == galleryName ? selectedIndex : undefined} />
+                            </div>
+                        </div>
+                    }
+                    )}
+            </>}
             {targetTheme.organizationUrl || targetTheme.organizationUrl || targetTheme.privacyUrl || targetTheme.copyrightText ? <div className="ui horizontal small divided link list homefooter" role="contentinfo">
                 {targetTheme.organizationUrl && targetTheme.organization ? <a className="item" target="_blank" rel="noopener noreferrer" href={targetTheme.organizationUrl}>{targetTheme.organization}</a> : undefined}
                 {targetTheme.selectLanguage ? <sui.Link className="item" icon="xicon globe" text={lf("Language")} onClick={this.showLanguagePicker} onKeyDown={fireClickOnEnter} role="button" /> : undefined}
@@ -277,10 +870,6 @@ export class ProjectSettingsMenu extends data.Component<ProjectSettingsMenuProps
         this.props.parent.toggleGreenScreen();
     }
 
-    toggleAccessibleBlocks() {
-        this.props.parent.toggleAccessibleBlocks("homesettings");
-    }
-
     showResetDialog() {
         pxt.tickEvent("home.reset", undefined, { interactiveConsent: true });
         this.props.parent.showResetDialog();
@@ -321,23 +910,71 @@ export class ProjectSettingsMenu extends data.Component<ProjectSettingsMenuProps
         const showFeedbackOption = pxt.U.ocvEnabled();
         sendUpdateFeedbackTheme(highContrast);
 
-        return <sui.DropdownMenu role="menuitem" icon={'setting large'} title={lf("Settings")} className="item icon more-dropdown-menuitem" ref={ref => this.dropdown = ref}>
-            {targetTheme.selectLanguage && <sui.Item icon='xicon globe' role="menuitem" text={lf("Language")} onClick={this.showLanguagePicker} />}
-            <sui.Item role="menuitem" icon="paint brush" text={lf("Theme")} onClick={this.showThemePicker} />
-            {githubUser && <div className="ui divider"></div>}
-            {githubUser && <div className="ui item" title={lf("Unlink {0} from GitHub", githubUser.name)} role="menuitem" onClick={this.signOutGithub}>
-                <div className="avatar" role="presentation">
-                    <img className="ui circular image" src={githubUser.photo} alt={lf("User picture")} />
-                </div>
-                {lf("Disconnect GitHub")}
-            </div>}
-            {showDivider && <div className="ui divider"></div>}
-            {/* {reportAbuse ? <sui.Item role="menuitem" icon="warning circle" text={lf("Report Abuse...")} onClick={this.showReportAbuse} /> : undefined} */}
-            {/* <sui.Item role="menuitem" icon='sign out' text={lf("Reset")} onClick={this.showResetDialog} /> */}
-            <sui.Item role="menuitem" text={lf("About...")} onClick={this.showAboutDialog} />
-            <sui.Item role="menuitem" icon="comment" text={lf("Feedback")} onClick={this.showFeedbackDialog} />
-            {/* {showFeedbackOption ? <sui.Item role="menuitem" icon="comment" text={lf("Feedback")} onClick={this.showFeedbackDialog} /> : undefined} */}
-        </sui.DropdownMenu>;
+        const items: MenuItem[] = [];
+        if (targetTheme.selectLanguage) {
+            items.push({
+                role: "menuitem",
+                leftIcon: "xicon globe",
+                label: lf("Language"),
+                title: lf("Language"),
+                onClick: this.showLanguagePicker
+            });
+        }
+
+        items.push({
+            role: "menuitem",
+            leftIcon: "icon paint brush",
+            label: lf("Theme"),
+            title: lf("Theme"),
+            onClick: this.showThemePicker
+        });
+
+        if (githubUser) {
+            items.push({ role: "separator" });
+            items.push({
+                role: "menuitem",
+                className: "github-menuitem",
+                title: lf("Unlink {0} from GitHub", githubUser.name),
+                onClick: this.signOutGithub,
+                children: <>
+                    <div className="avatar" role="presentation">
+                        <img src={githubUser.photo} alt={lf("User picture")} />
+                    </div>
+                    {lf("Disconnect GitHub")}
+                </>
+            });
+        }
+
+        if (showDivider) {
+            items.push({ role: "separator" });
+        }
+
+        items.push({
+            role: "menuitem",
+            leftIcon: "icon info circle",
+            label: lf("About..."),
+            title: lf("About..."),
+            onClick: this.showAboutDialog
+        });
+
+        // Ctrl Alt Code: no Report Abuse or Reset, and Feedback is always shown.
+        items.push({
+            role: "menuitem",
+            leftIcon: "icon comment",
+            label: lf("Feedback"),
+            title: lf("Feedback"),
+            onClick: this.showFeedbackDialog
+        });
+
+        return (
+            <MenuDropdown
+                id="settings-menuitem"
+                className="settings-menuitem"
+                title={lf("Settings")}
+                icon="icon setting large"
+                items={items}
+            />
+        );
     }
 }
 
@@ -594,7 +1231,7 @@ interface ProjectsCarouselProps extends ISettingsProps {
     cardWidth?: number;
     onClick: (src: any, action?: pxt.CodeCardAction) => void;
     selectedIndex?: number;
-    setSelected?: (name: string, index: number) => void;
+    setSelected?: (name: string, index?: number) => void;
     shuffle?: pxt.GalleryShuffle;
 }
 
@@ -614,6 +1251,7 @@ export class ProjectsCarousel extends data.Component<ProjectsCarouselProps, Proj
         }
 
         this.closeDetail = this.closeDetail.bind(this);
+        this.closeDetailFromCloseButton = this.closeDetailFromCloseButton.bind(this);
         this.closeDetailOnEscape = this.closeDetailOnEscape.bind(this);
         this.reload = this.reload.bind(this);
         this.showScriptManager = this.showScriptManager.bind(this);
@@ -665,15 +1303,26 @@ export class ProjectsCarousel extends data.Component<ProjectsCarouselProps, Proj
         this.props.parent.showScriptManager();
     }
 
-    closeDetail() {
+    closeDetail(restoreFocus?: boolean) {
         const { name } = this.props;
+        const sourceCard = restoreFocus ? this.getSelectedCardDOM() : undefined;
         pxt.tickEvent("projects.detail.close");
         this.props.setSelected(name, undefined);
+        if (restoreFocus) focusCard(sourceCard);
+    }
+
+    closeDetailFromCloseButton(e: React.MouseEvent<HTMLElement>) {
+        this.closeDetail(shouldRestoreFocusAfterClose(e));
     }
 
     getCarouselDOM() {
         let carouselDom = ReactDOM.findDOMNode(this.refs["carousel"]);
         return carouselDom;
+    }
+
+    private getSelectedCardDOM(): HTMLElement | undefined {
+        const carouselDom = this.getCarouselDOM() as Element;
+        return carouselDom?.querySelector(".carouselitem.selected > .ui.card") as HTMLElement;
     }
 
     getDetailDOM() {
@@ -684,7 +1333,7 @@ export class ProjectsCarousel extends data.Component<ProjectsCarouselProps, Proj
     closeDetailOnEscape(e: KeyboardEvent) {
         const charCode = core.keyCodeFromEvent(e);
         if (charCode != core.ESC_KEY) return;
-        this.closeDetail();
+        this.closeDetail(true);
 
         document.removeEventListener('keydown', this.closeDetailOnEscape);
         e.preventDefault();
@@ -700,7 +1349,8 @@ export class ProjectsCarousel extends data.Component<ProjectsCarouselProps, Proj
         this.setState({})
     }
 
-    handleCardClick(e: any, scr: pxt.CodeCard, index?: number) {
+    handleCardClick(e: Event, scr: pxt.CodeCard, index?: number) {
+        e.preventDefault();
         const { name } = this.props;
         if (this.props.setSelected && !(scr && scr.directOpen)) {
             // Set this item as selected
@@ -757,7 +1407,6 @@ export class ProjectsCarousel extends data.Component<ProjectsCarouselProps, Proj
                         )}
                     </carousel.Carousel>
                     {selectedElement && <div ref="detailView" className={`detailview`}>
-                        <sui.CloseButton onClick={this.closeDetail} />
                         <ProjectsDetail parent={this.props.parent}
                             name={selectedElement.name}
                             key={'detail' + selectedElement.name}
@@ -776,6 +1425,7 @@ export class ProjectsCarousel extends data.Component<ProjectsCarouselProps, Proj
                             tags={selectedElement.tags}
                             otherActions={selectedElement.otherActions}
                         />
+                        <sui.CloseButton onClick={this.closeDetailFromCloseButton} />
                     </div>}
                 </div>
             }
@@ -913,6 +1563,16 @@ export interface ProjectsDetailProps extends ISettingsProps {
 export interface ProjectsDetailState {
     shareDialogVisible?: boolean;
     shareDialogEditor?: pxt.CodeCardEditorType;
+    shareDialogActionId?: string;
+    resolvedForumShareUrl?: string;
+    resolvingForumShare?: boolean;
+}
+
+interface ShareActionOption {
+    key: string;
+    label: string;
+    action?: pxt.CodeCardAction;
+    cardType: pxt.CodeCardType;
 }
 
 export class ProjectsDetail extends data.Component<ProjectsDetailProps, ProjectsDetailState> {
@@ -930,19 +1590,31 @@ export class ProjectsDetail extends data.Component<ProjectsDetailProps, Projects
         this.showShareDialog = this.showShareDialog.bind(this);
         this.hideShareDialog = this.hideShareDialog.bind(this);
         this.setShareDialogEditor = this.setShareDialogEditor.bind(this);
+        this.setShareDialogAction = this.setShareDialogAction.bind(this);
         this.linkRef = React.createRef<HTMLAnchorElement>();
     }
 
     private showShareDialog() {
+        const shareActions = this.getShareableActions();
+        if (!shareActions.length) return;
+
+        if (this.props.cardType === "forumUrl") {
+            this.ensureForumShareLink();
+        }
+
         pxt.tickEvent("projects.share.open", { cardType: this.props.cardType }, { interactiveConsent: true });
-        const editors = this.getShareableEditors();
+
+        const previousActionId = this.state.shareDialogActionId;
+        const selectedAction = shareActions.find(action => action.key === previousActionId) || shareActions[0];
+        const editors = this.getShareableEditors(selectedAction?.action);
         const previousEditor = this.state.shareDialogEditor;
         const selectedEditor = previousEditor && editors.indexOf(previousEditor) !== -1
             ? previousEditor
             : editors[0];
         this.setState({
             shareDialogVisible: true,
-            shareDialogEditor: selectedEditor
+            shareDialogEditor: selectedEditor,
+            shareDialogActionId: selectedAction?.key
         });
     }
 
@@ -954,10 +1626,74 @@ export class ProjectsDetail extends data.Component<ProjectsDetailProps, Projects
         this.setState({ shareDialogEditor: editor });
     }
 
-    private getShareableEditors(): pxt.CodeCardEditorType[] {
-        const { cardType, otherActions } = this.props;
+    private setShareDialogAction(actionKey: string) {
+        const shareActions = this.getShareableActions();
+        const selectedAction = shareActions.find(action => action.key === actionKey) || shareActions[0];
+        if (!selectedAction) return;
 
-        if (cardType !== "tutorial" && cardType !== "example" && cardType !== "codeExample")
+        const editors = this.getShareableEditors(selectedAction.action).filter(e => !!e) as pxt.CodeCardEditorType[];
+        const previousEditor = this.state.shareDialogEditor;
+        const shareDialogEditor = previousEditor && editors.indexOf(previousEditor) !== -1
+            ? previousEditor
+            : editors[0];
+
+        this.setState({
+            shareDialogActionId: selectedAction.key,
+            shareDialogEditor
+        });
+    }
+
+    private buildSharedExampleLink(raw: string): string {
+        return this.getShareableLink({
+            url: raw,
+            cardType: "sharedExample"
+        });
+    }
+
+    private getForumEditorShareLink(): string {
+        const { cardType, scr, url } = this.props;
+        if (cardType !== "forumUrl") return undefined;
+
+        const shareUrl = scr?.shareUrl || (this.props as any)?.shareUrl;
+        if (shareUrl) return this.buildSharedExampleLink(shareUrl);
+
+        if (this.state?.resolvedForumShareUrl) return this.state.resolvedForumShareUrl;
+
+        const parsed = pxt.Cloud.parseScriptId(url);
+        if (parsed) return this.buildSharedExampleLink(parsed);
+
+        return undefined;
+    }
+
+    private async ensureForumShareLink() {
+        const { cardType, url } = this.props;
+        if (cardType !== "forumUrl") return;
+        if (this.getForumEditorShareLink() || this.state.resolvingForumShare) return;
+        if (pxt.BrowserUtils.isPxtElectron()) return;
+
+        this.setState({ resolvingForumShare: true });
+        try {
+            const projectId = await pxt.discourse.extractSharedIdFromPostUrl(url);
+            if (projectId) {
+                const link = this.buildSharedExampleLink(projectId);
+                if (link) {
+                    this.setState({ resolvedForumShareUrl: link, resolvingForumShare: false });
+                    return;
+                }
+            }
+        } catch (e) {
+            pxt.debug("Unable to resolve optional forum share link");
+        }
+        this.setState({ resolvingForumShare: false });
+    }
+
+    private getShareableEditors(action?: pxt.CodeCardAction): pxt.CodeCardEditorType[] {
+        const { otherActions } = this.props;
+
+        const primaryType = this.getShareActionCardType(action);
+        if (!primaryType) return [undefined];
+
+        if (!this.isEditorShareableCardType(primaryType))
             return [undefined];
 
         const available: pxt.CodeCardEditorType[] = [];
@@ -967,15 +1703,45 @@ export class ProjectsDetail extends data.Component<ProjectsDetailProps, Projects
             if (available.indexOf(editor) === -1) available.push(editor);
         }
 
-        addEditor(this.getActionEditor(cardType, undefined));
-
-        for (const action of (otherActions ?? [])) {
-            const actionCardType: pxt.CodeCardType = action.cardType || cardType;
-            if (actionCardType !== cardType) continue;
-            addEditor(this.getActionEditor(actionCardType, action));
+        const addEditorFromAction = (editorAction?: pxt.CodeCardAction) => {
+            const actionCardType = this.getShareActionCardType(editorAction);
+            if (actionCardType !== primaryType || !this.isSameShareActionGroup(action, editorAction)) return;
+            addEditor(this.getActionEditor(actionCardType, editorAction));
         }
 
+        addEditorFromAction(action);
+        if (action) addEditorFromAction(undefined);
+
+        for (const otherAction of otherActions || []) addEditorFromAction(otherAction);
+
         return available;
+    }
+
+    private getShareActionCardType(action?: pxt.CodeCardAction): pxt.CodeCardType {
+        return action?.cardType || this.props.cardType;
+    }
+
+    private isEditorShareableCardType(cardType: pxt.CodeCardType): boolean {
+        return cardType === "tutorial" || cardType === "example" || cardType === "codeExample" || cardType === "sharedExample";
+    }
+
+    private isSameShareActionGroup(first?: pxt.CodeCardAction, second?: pxt.CodeCardAction): boolean {
+        return this.getShareActionCardType(first) === this.getShareActionCardType(second)
+            && this.getActionLabel(first) === this.getActionLabel(second);
+    }
+
+    private getShareActionForEditor(action?: pxt.CodeCardAction, editor?: pxt.CodeCardEditorType): pxt.CodeCardAction | undefined {
+        const primaryType = this.getShareActionCardType(action);
+        if (!editor || !this.isEditorShareableCardType(primaryType)) return action;
+
+        const candidates = [action, undefined].concat(this.props.otherActions || []);
+        for (const candidate of candidates) {
+            const candidateType = this.getShareActionCardType(candidate);
+            if (candidateType !== primaryType || !this.isSameShareActionGroup(action, candidate)) continue;
+            if (this.getActionEditor(candidateType, candidate) === editor) return candidate;
+        }
+
+        return action;
     }
 
     protected isLink(actionType?: pxt.CodeCardType) {
@@ -1083,18 +1849,98 @@ export class ProjectsDetail extends data.Component<ProjectsDetailProps, Projects
         </div>
     }
 
-    protected getShareableLink(overrideEditor?: pxt.CodeCardEditorType): string {
-        const { cardType, url, scr } = this.props;
+    protected getActionLabel(action?: pxt.CodeCardAction): string {
+        const { cardType, buttonLabel } = this.props;
+        if (!action) {
+            return buttonLabel ? ts.pxtc.Util.rlf(buttonLabel) : this.getClickLabel(cardType);
+        }
+
+        const candidate = (action as any)?.buttonLabel || (action as any)?.label;
+        if (candidate) return ts.pxtc.Util.rlf(candidate);
+
+        return this.getClickLabel(action.cardType || cardType);
+    }
+
+    protected getShareableActions(): ShareActionOption[] {
+        const actions: ShareActionOption[] = [];
+        const seen = new Set<string>();
+        const seenEditorActionGroups = new Set<string>();
+        const primaryType = this.props.cardType;
+        const scr = this.props.scr;
+
+        const addAction = (key: string, action?: pxt.CodeCardAction, precomputedUrl?: string) => {
+            const shareUrl = precomputedUrl || this.getShareableLink(action);
+            const cardType = this.getShareActionCardType(action);
+
+            if (!cardType || !shareUrl || seen.has(shareUrl)) return;
+
+            const actionGroup = `${cardType}:${this.getActionLabel(action)}`;
+            if (action?.editor && this.isEditorShareableCardType(cardType) && seenEditorActionGroups.has(actionGroup)) return;
+
+            seen.add(shareUrl);
+            if (this.isEditorShareableCardType(cardType)) seenEditorActionGroups.add(actionGroup);
+
+            actions.push({
+                key,
+                label: this.getActionLabel(action),
+                action,
+                cardType
+            });
+        };
+
+        addAction("primary", undefined);
+
+        const otherActions = this.props.otherActions || [];
+        for (let i = 0; i < otherActions.length; i++) {
+            const action = otherActions[i];
+            addAction(`other-${i}-${action.cardType || primaryType}`, action);
+        }
+
+        if (primaryType === "forumUrl") {
+            const shareUrl = scr?.shareUrl || (this.props as any)?.shareUrl;
+            if (shareUrl) {
+                const precomputed = this.buildSharedExampleLink(shareUrl);
+                addAction("forum-editor", {
+                    url: shareUrl,
+                    cardType: "sharedExample",
+                    editor: undefined,
+                    buttonLabel: lf("Open in Editor")
+                } as any, precomputed);
+            } else {
+                const forumEditorLink = this.getForumEditorShareLink();
+                if (forumEditorLink) {
+                    addAction("forum-editor", {
+                        url: forumEditorLink,
+                        cardType: "sharedExample",
+                        editor: undefined,
+                        buttonLabel: lf("Open in Editor")
+                    } as any, forumEditorLink);
+                }
+            }
+        }
+
+        return actions;
+    }
+
+    protected getShareableLink(action?: pxt.CodeCardAction, overrideEditor?: pxt.CodeCardEditorType): string {
+        const editorAction = this.getShareActionForEditor(action, overrideEditor);
+        const { cardType: baseCardType, url, scr } = this.props;
+        const cardType = editorAction?.cardType || baseCardType;
         if (!cardType) return undefined;
 
-        const relPrefix = pxt.webConfig?.relprefix?.replace(/-+$/, "");
-        const baseUrl = `${window.location.origin}${relPrefix}`;
+        const relPrefix = (pxt.webConfig?.relprefix || "").replace(/-+$/, "");
+        const liveBaseUrl = (pxt.appTarget?.appTheme?.embedUrl || pxt.appTarget?.appTheme?.homeUrl || "").replace(/\/+$/, "");
+        const defaultBaseUrl = `${window.location.origin}${relPrefix}`;
+        const baseUrl = pxt.BrowserUtils.isPxtElectron() && liveBaseUrl
+            ? `${liveBaseUrl}${relPrefix}`
+            : defaultBaseUrl;
 
-        const cardUrl = (scr?.url || url) as string;
-        const defaultEditor = this.getActionEditor(cardType, undefined);
-        const includeEditorPrefix = !!overrideEditor
-            && overrideEditor !== defaultEditor;
-        const editorPrefix = includeEditorPrefix ? normalizeEditorPrefix(overrideEditor) : "";
+        const cardUrl = (editorAction?.url || scr?.url || url) as string;
+        const defaultEditor = this.getActionEditor(cardType, editorAction);
+        const requestedEditor = overrideEditor || editorAction?.editor;
+        const includeEditorPrefix = !!requestedEditor
+            && (requestedEditor !== defaultEditor || editorAction?.editor === requestedEditor);
+        const editorPrefix = includeEditorPrefix ? normalizeEditorPrefix(requestedEditor) : "";
 
         switch (cardType) {
             case "tutorial": {
@@ -1109,7 +1955,7 @@ export class ProjectsDetail extends data.Component<ProjectsDetailProps, Projects
                 return `${baseUrl}#example:${editorPrefix}${examplePath}`;
             }
             case "sharedExample": {
-                const raw = cardUrl || (scr as any)?.shareUrl;
+                const raw = cardUrl || (editorAction as any)?.shareUrl || (scr as any)?.shareUrl;
                 if (!raw) return undefined;
 
                 const repoId = pxt.github.normalizeRepoId(raw);
@@ -1216,14 +2062,18 @@ export class ProjectsDetail extends data.Component<ProjectsDetailProps, Projects
         const video = !highContrast && !pxt.BrowserUtils.isElectron() && !pxt.BrowserUtils.isIOS() && videoUrl;
         const showVideoOrImage = !pxt.appTarget.appTheme.hideHomeDetailsVideo;
         const youTubeWatchUrl = pxt.youtube.watchUrl(youTubeId, youTubePlaylistId);
-        const shareableLink = pxt.appTarget.appTheme.shareHomepageContent ? this.getShareableLink() : undefined;
-        const shareEditors = this.getShareableEditors().filter(e => !!e) as pxt.CodeCardEditorType[];
-        const shareDialogEditor = this.state.shareDialogEditor && shareEditors.indexOf(this.state.shareDialogEditor) !== -1
+        const shareActions = pxt.appTarget.appTheme.shareHomepageContent ? this.getShareableActions() : [];
+        const selectedShareAction = shareActions.find(action => action.key === this.state.shareDialogActionId) || shareActions[0];
+        const shareEditors = this.getShareableEditors(selectedShareAction?.action);
+        const shareEditorOptions = shareEditors.filter(e => !!e) as pxt.CodeCardEditorType[];
+        const shareDialogEditor = shareEditorOptions.length && shareEditorOptions.indexOf(this.state.shareDialogEditor) !== -1
             ? this.state.shareDialogEditor
-            : shareEditors[0];
-        const shareUrlForDialog = pxt.appTarget.appTheme.shareHomepageContent
-            ? this.getShareableLink(shareDialogEditor)
+            : shareEditorOptions[0];
+        const shareUrlForDialog = pxt.appTarget.appTheme.shareHomepageContent && selectedShareAction
+            ? this.getShareableLink(selectedShareAction.action, shareDialogEditor)
             : undefined;
+        const hasShareActions = pxt.appTarget.appTheme.shareHomepageContent && shareActions.length > 0;
+        const showYouTubeButton = !!cardType && !!youTubeWatchUrl && this.isYouTubeOnline();
 
         let clickLabel: string;
         if (buttonLabel)
@@ -1237,41 +2087,6 @@ export class ProjectsDetail extends data.Component<ProjectsDetailProps, Projects
                 {video ? <video className="video" src={video} autoPlay={true} controls={false} loop={true} playsInline={true} />
                     : <div className="image" style={{ backgroundImage: `url("${image}")` }} />}
             </div>}
-            <div className="column six wide">
-                <div className="segment">
-                    <div className="header"> {name} </div>
-                    {tags && <div className="ui labels">
-                        {tags.map(tag => <div className={`ui ${tagColors[tag] || ''} label`}>{pxt.Util.rlf(tag)}
-                        </div>)}</div>}
-                    <div className="description-container">
-                        {descriptions && descriptions.map((desc, index) => {
-                            return <p key={`line${index}`} className="detail">
-                                {desc}
-                            </p>
-                        })}
-                    </div>
-                    {!!cardType && youTubeWatchUrl && this.isYouTubeOnline() &&
-                        // show youtube card
-                        // thumbnail url `https://img.youtube.com/vi/${youTubeId}/default.jpg`
-                        <sui.Link
-                            href={youTubeWatchUrl}
-                            target="_blank"
-                            icon="play"
-                            text={lf("Play Video Lesson")}
-                            className={`yt-button button attached approve large inverted`}
-                            title={lf("Open YouTube video in new window")}
-                        />}
-                    {pxt.appTarget.appTheme.shareHomepageContent && !!shareableLink &&
-                        <sui.Button
-                            text={lf("Share")}
-                            className={`home-share-button button attached approve large`}
-                            onClick={this.showShareDialog}
-                            onKeyDown={fireClickOnEnter}
-                            title={lf("Create a link to share this content")} ariaLabel={lf("Create a link to share this content")}
-                        />
-                    }
-                </div>
-            </div>
             <div className="actions column ten wide">
                 <div className="segment">
                     {this.getActionCard(clickLabel, cardType, this.handleDetailClick, true, undefined, undefined, actionIcon)}
@@ -1289,6 +2104,40 @@ export class ProjectsDetail extends data.Component<ProjectsDetailProps, Projects
                     }
                 </div>
             </div>
+            <div className="project-info column six wide">
+                <div className="segment">
+                    <div className="header"> {name} </div>
+                    {tags && <div className="ui labels">
+                        {tags.map(tag => <div className={`ui ${tagColors[tag] || ''} label`}>{pxt.Util.rlf(tag)}
+                        </div>)}</div>}
+                    <div className="description-container">
+                        {descriptions && descriptions.map((desc, index) => {
+                            return <p key={`line${index}`} className="detail">
+                                {desc}
+                            </p>
+                        })}
+                    </div>
+                    {showYouTubeButton &&
+                        // show youtube card
+                        // thumbnail url `https://img.youtube.com/vi/${youTubeId}/default.jpg`
+                        <sui.Link
+                            href={youTubeWatchUrl}
+                            target="_blank"
+                            icon="play"
+                            text={lf("Play Video Lesson")}
+                            className={`yt-button button attached approve large inverted`}
+                            title={lf("Open YouTube video in new window")}
+                        />}
+                    {hasShareActions &&
+                        <Button
+                            label={lf("Share")}
+                            className={`home-share-button button attached approve large`}
+                            onClick={this.showShareDialog}
+                            title={lf("Create a link to share this content")} ariaLabel={lf("Create a link to share this content")}
+                        />
+                    }
+                </div>
+            </div>
         </div>
 
         <ShareLinkDialog
@@ -1296,17 +2145,29 @@ export class ProjectsDetail extends data.Component<ProjectsDetailProps, Projects
             shareUrl={shareUrlForDialog}
             onClose={this.hideShareDialog}
         >
-            {shareEditors.length > 1 &&
+            {shareActions.length > 1 &&
+                <EditorToggle
+                    id="homepage-share-action-toggle"
+                    className="slim tablet-compact"
+                    items={shareActions.map((action: ShareActionOption) => ({
+                        label: action.label,
+                        title: lf("Share link for {0}", action.label),
+                        focusable: true,
+                        onClick: () => this.setShareDialogAction(action.key)
+                    }))}
+                    selected={Math.max(0, shareActions.findIndex(action => action.key === selectedShareAction?.key))}
+                />}
+            {shareEditorOptions.length > 1 &&
                 <EditorToggle
                     id="homepage-share-editor-toggle"
                     className="slim tablet-compact"
-                    items={shareEditors.map((e: pxt.CodeCardEditorType) => ({
+                    items={shareEditorOptions.map((e: pxt.CodeCardEditorType) => ({
                         label: e === "blocks" ? lf("Blocks") : e === "py" ? lf("Python") : lf("JavaScript"),
                         title: e === "blocks" ? lf("Share as Blocks") : e === "py" ? lf("Share as Python") : lf("Share as JavaScript"),
                         focusable: true,
                         onClick: () => this.setShareDialogEditor(e)
                     }))}
-                    selected={Math.max(0, shareEditors.indexOf(shareDialogEditor))}
+                    selected={Math.max(0, shareEditorOptions.indexOf(shareDialogEditor))}
                 />}
         </ShareLinkDialog>
         </>;
@@ -1318,6 +2179,8 @@ function codeCardButtonLabel(cardType: string, youTubeId?: string, youTubePlayli
         return lf("Start Tutorial");
     else if (cardType == "codeExample" || cardType == "example")
         return lf("Open Example");
+    else if (cardType == "file")
+        return lf("Open Project");
     else if (cardType == "forumUrl")
         return lf("Open in Forum");
     else if (cardType == "sharedExample")
@@ -1365,23 +2228,26 @@ function codeCardUrl(props: Partial<ProjectsDetailProps>) {
 
 function cardActionButton(props: Partial<ProjectsDetailProps>, className: string, text: string, type: pxt.CodeCardType, onClick: any, autoFocus?: boolean, actionTitle?: string, linkRef?: React.RefObject<HTMLAnchorElement>) {
     const asLink = cardIsLink(props, type) && type != "forumExample";
-    const label = asLink ? lf("Open link in new window") : lf("Open in {0}", actionTitle || lf("Editor"));
+    const label = asLink ? lf("{0}, opens in new window", text) : lf("{0}, opens in {1}", text, actionTitle || lf("Editor"));
 
+    // todo: Left these two specifically with the ui class from semantic
+    // because messing with them too much had too many side effects
+    // for a side fix (detail card buttons, etc)
     return asLink ? // TODO (shakao)  migrate forumurl to otherAction json in md
-        <sui.Link
+        <Link
+            ref={autoFocus ? linkRef : undefined}
             href={codeCardUrl(props)}
-            refCallback={autoFocus ? linkRef : undefined}
             target={'_blank'}
-            text={text}
-            className={className}
+            className={`ui ${className} card-action-button-link`}
             title={label} ariaLabel={label}
-            autoFocus={autoFocus}
-        />
-        : <sui.Button
-            text={text}
-            className={className}
+            tabIndex={0}
+        >
+            <span className="ui text">{text}</span>
+        </Link>
+        : <Button
+            label={text}
+            className={`ui ${className}`}
             onClick={onClick}
-            onKeyDown={fireClickOnEnter}
             autoFocus={autoFocus}
             title={label} ariaLabel={label}
         />
@@ -1528,12 +2394,11 @@ export class ImportDialog extends data.Component<ISettingsProps, ImportDialogSta
                 closeIcon={true} header={lf("Import")}
                 closeOnDimmerClick closeOnDocumentClick closeOnEscape
             >
-                <div className={`ui ${cardClass} cards`}>
+                <div className={`ui ${cardClass} stackable cards`}>
                     {showOpenFiles &&
                         <codecard.CodeCardView
                             ariaLabel={lf("Open files from your computer")}
                             role="button"
-                            key={'import'}
                             icon="upload"
                             iconColor="secondary"
                             name={lf("Import File...")}
@@ -1544,7 +2409,6 @@ export class ImportDialog extends data.Component<ISettingsProps, ImportDialogSta
                         <codecard.CodeCardView
                             ariaLabel={lf("Open a shared project URL or GitHub repo")}
                             role="button"
-                            key={'importurl'}
                             icon="cloud download"
                             iconColor="secondary"
                             name={lf("Import URL...")}
@@ -1555,7 +2419,6 @@ export class ImportDialog extends data.Component<ISettingsProps, ImportDialogSta
                         <codecard.CodeCardView
                             ariaLabel={lf("Clone or create your own GitHub repository")}
                             role="button"
-                            key={'importgithub'}
                             icon="github"
                             iconColor="secondary"
                             name={lf("Your GitHub Repo...")}
@@ -1653,10 +2516,9 @@ export class ExitAndSaveDialog extends data.Component<ISettingsProps, ExitAndSav
                 closeOnDimmerClick closeOnDocumentClick closeOnEscape
             >
                 <div>
-                    <p>{prompt}</p>
                     <div className="ui form">
                         <sui.Input ref="filenameinput" id={"projectNameInput"}
-                            ariaLabel={prompt} autoComplete={false}
+                            label={prompt} labelWrapper="p" autoComplete={false}
                             value={projectName || ''} onChange={this.handleChange} onEnter={this.save}
                             selectOnMount={!mobile} autoFocus={!mobile} />
                     </div>
@@ -1791,10 +2653,9 @@ export class NewProjectDialog extends data.Component<ISettingsProps, NewProjectD
             closeOnDimmerClick closeOnDocumentClick closeOnEscape
         >
             <div>
-                <p>{prompt}</p>
                 <div className="ui form">
                     <sui.Input ref="filenameinput" id={"projectNameInput"}
-                        ariaLabel={prompt} autoComplete={false}
+                        label={prompt} labelWrapper="p" autoComplete={false}
                         value={name || ''} onChange={this.handleTextChange} onEnter={this.save}
                         selectOnMount={!mobile} autoFocus={!mobile} />
                 </div>

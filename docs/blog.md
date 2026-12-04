@@ -1,5 +1,45 @@
 # Microsoft MakeCode Blog
 
+## [A Decade of Making and Coding](/blog/10th-anniversary)
+
+September 25th, 2026 by [Jaqster](https://github.com/jaqster)
+
+Happy 10th Birthday Microsoft MakeCode! This month, we're celebrating this 10-year milestone to reflect on the impact MakeCode has made, to thank the community and partners who made it possible...
+
+**[Continue reading this blog post](/blog/10th-anniversary)**
+
+## [MakeCode Arcade August 2026 Update](/blog/arcade/update-aug-2026)
+
+August 31st, 2026 by [Jaqster](https://github.com/jaqster)
+
+Two updates in one year?! Well, what was supposed to be a simple default theme change turned into  a full version update!
+
+**[Continue reading this blog post](/blog/arcade/update-aug-2026)**
+
+## [MakeCode for the micro:bit 2026 – Accessible Blocks are here!](/blog/microbit/2026-release)
+
+July 13, 2026 by [Jaqster](https://github.com/jaqster)
+
+As part of our annual MakeCode for the micro:bit release, we are so excited ship one of the first fully accessible block-based code editors!!!
+
+**[Continue reading this blog post](/blog/microbit/2026-release)**
+
+## [Summer 2026 – MakeCode Professional Development](/blog/csp/summer-pd-2026)
+
+April 6th, 2026 by [Jaqster](https://github.com/jaqster)
+
+Planning your summer schedule? Make sure to register for some of these FREE MakeCode Professional Development opportunities.
+
+**[Continue reading this blog post](/blog/csp/summer-pd-2026)**
+
+## [MakeCode Arcade 2026 Update](/blog/arcade/update-feb-2026)
+
+February 13th, 2026 by [Jaqster](https://github.com/jaqster)
+
+Today we are pleased to release our 2026 MakeCode Arcade updates!
+
+**[Continue reading this blog post](/blog/arcade/update-feb-2026)**
+
 ## [Interview with MakeCode Arcade Game Maker](/blog/arcade/code-ninjas)
 
 December 19, 2025 by [Jaqster](https://github.com/jaqster)
@@ -337,7 +377,7 @@ Ringing in the New Year with a New Release! The MakeCode team is very happy and 
 
 December 19th, 2019 by [Pelikhan](https://github.com/pelikhan)
 
-The latest episode of our GitHub intergration - streamlining the hosting of code
+The latest episode of our GitHub integration - streamlining the hosting of code
 in GitHub inside of MakeCode!
 **[Continue reading this blog post](/blog/makecode-with-github)**
 

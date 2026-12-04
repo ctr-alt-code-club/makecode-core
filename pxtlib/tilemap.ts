@@ -755,7 +755,7 @@ namespace pxt {
             }
         }
 
-        public pushUndo() {
+        public pushUndo(protectedAssetId?: string) {
             if (this.undoStack.length && this.committedState.revision === this.state.revision) return;
             this.redoStack = [];
             this.undoStack.push({
@@ -770,7 +770,7 @@ namespace pxt {
             }
 
             this.committedState = this.cloneState();
-            this.cleanupTemporaryAssets();
+            this.cleanupTemporaryAssets(protectedAssetId);
         }
 
         public revision() {
@@ -843,8 +843,10 @@ namespace pxt {
          * @param skipIDs string[] a list of string ids (block id, asset id, or file name) to ignore
          **/
         public isAssetUsed(asset: Asset, files?: pxt.Map<{content: string}>, skipIDs?: string[]): boolean {
-            let blockIds = asset.meta?.blockIDs?.filter(id => !skipIDs || skipIDs?.indexOf(id) < 0) || [];
-            if (blockIds.length > 0) return true;
+            if (!asset.meta?.displayName || !files) {
+                let blockIds = asset.meta?.blockIDs?.filter(id => !skipIDs || skipIDs?.indexOf(id) < 0) || [];
+                if (blockIds.length > 0) return true;
+            }
 
             if (asset.type == pxt.AssetType.Tile) {
                 for (const tm of this.getAssets(AssetType.Tilemap)) {
@@ -857,74 +859,88 @@ namespace pxt {
             }
 
             if (files) {
+                const config = U.jsonTryParse(files["pxt.json"]?.content) as pxt.PackageConfig;
+
+                const filesToCheck: string[] = [];
+
+                if (config?.files) {
+                    for (const file of config.files) {
+                        if (file.endsWith(".g.ts")) continue;
+                        if (skipIDs && (skipIDs.indexOf(file) !== -1)) continue;
+
+                        if (file.endsWith(".ts") && file !== pxt.MAIN_TS || file.endsWith(".py") && file !== pxt.MAIN_PY) {
+                            filesToCheck.push(file);
+                        }
+                    }
+                }
+
+                if (config?.preferredEditor === pxt.BLOCKS_PROJECT_NAME) {
+                    filesToCheck.push(pxt.MAIN_BLOCKS);
+                }
+                else if (config?.preferredEditor === pxt.JAVASCRIPT_PROJECT_NAME) {
+                    filesToCheck.push(pxt.MAIN_TS);
+                }
+                else if (config?.preferredEditor === pxt.PYTHON_PROJECT_NAME) {
+                    filesToCheck.push(pxt.MAIN_PY);
+                }
+
+                const references: string[] = [];
+
                 const shortId = Util.escapeForRegex(getShortIDForAsset(asset));
                 const displayName = Util.escapeForRegex(asset.meta?.displayName) || "";
 
-                let assetTsRefs: string;
+                const addNamespaceReference = (namespace: string, fun: string, id: string) => {
+                    references.push(`${namespace}\\s*\\.\\s*${fun}\`\\s*${id}\\s*\``);
+                }
+
                 switch (asset.type) {
                     case pxt.AssetType.Tile:
-                        assetTsRefs = `myTiles.${shortId}|assets.tile\`${shortId}\``;
-                        if (displayName) assetTsRefs += `|assets.tile\`${displayName}\``;
+                        references.push(`myTiles\\s*\\.\\s*${shortId}\\s*`);
+
+                        addNamespaceReference("assets", "tile", shortId);
+                        if (displayName) addNamespaceReference("assets", "tile", displayName);
                         break;
                     case pxt.AssetType.Tilemap:
-                        assetTsRefs = `tilemap\`${shortId}\``;
+                        references.push(`tilemap\`\\s*${shortId}\\s*\``);
+                        addNamespaceReference("assets", "tilemap", shortId);
+                        if (displayName) {
+                            references.push(`tilemap\`\\s*${displayName}\\s*\``);
+                            addNamespaceReference("assets", "tilemap", displayName);
+                        }
                         break;
                     case pxt.AssetType.Animation:
-                        assetTsRefs = `assets.animation\`${shortId}\``;
-                        if (displayName) assetTsRefs += `|assets.animation\`${displayName}\``;
+                        addNamespaceReference("assets", "animation", shortId);
+                        if (displayName) addNamespaceReference("assets", "animation", displayName);
                         break;
                     case pxt.AssetType.Song:
-                        assetTsRefs = `assets.song\`${shortId}\``;
-                        if (displayName) assetTsRefs += `|assets.song\`${displayName}\``;
+                        addNamespaceReference("assets", "song", shortId);
+                        if (displayName) addNamespaceReference("assets", "song", displayName);
                         break;
                     case pxt.AssetType.Json:
-                        assetTsRefs = `assets.json\`${shortId}\``;
-                        if (displayName) assetTsRefs += `|assets.json\`${displayName}\``;
+                        addNamespaceReference("assets", "json", shortId);
+                        if (displayName) addNamespaceReference("assets", "json", displayName);
                         break;
                     default:
-                        assetTsRefs = `assets.image\`${shortId}\``;
-                        if (displayName) assetTsRefs += `|assets.image\`${displayName}\``;
+                        addNamespaceReference("assets", "image", shortId);
+                        if (displayName) addNamespaceReference("assets", "image", displayName);
                         break;
                 }
-                const assetTsRegex = new RegExp(assetTsRefs, "gm");
 
-                let assetPyRefs: string;
-                switch (asset.type) {
-                    case pxt.AssetType.Tile:
-                        assetPyRefs = `myTiles.${shortId}|assets.tile\("""${shortId}"""\)`;
-                        if (displayName) assetPyRefs += `|assets.tile\("""${displayName}"""\)`;
-                        break;
-                    case pxt.AssetType.Tilemap:
-                        assetPyRefs = `assets.tilemap\("""${shortId}"""\)`;
-                        break;
-                    case pxt.AssetType.Animation:
-                        assetPyRefs = `assets.animation\("""${shortId}"""\)`;
-                        if (displayName) assetPyRefs += `|assets.animation\("""${displayName}"""\)`;
-                        break;
-                    case pxt.AssetType.Song:
-                        assetPyRefs = `assets.song\("""${shortId}"""\)`;
-                        if (displayName) assetPyRefs += `|assets.song\("""${displayName}"""\)`;
-                        break;
-                    case pxt.AssetType.Json:
-                        assetPyRefs = `assets.json\("""${shortId}"""\)`;
-                        if (displayName) assetPyRefs += `|assets.json\("""${displayName}"""\)`;
-                        break;
-                    default:
-                        assetPyRefs = `assets.image\("""${shortId}"""\)`;
-                        if (displayName) assetPyRefs += `|assets.image\("""${displayName}"""\)`;
-                        break;
-                }
-                const assetPyRegex = new RegExp(assetPyRefs, "gm");
+                const regex = new RegExp(references.map(r => `(?:${r})`).join("|"));
+                const pyRegex = new RegExp(references.map(r => `(?:${r})`).join("|").replace(/`/g, '"""'));
 
-                for (let filename of Object.keys(files)) {
-                    if (skipIDs?.indexOf(filename) >= 0) continue;
+                for (const file of filesToCheck) {
+                    const content = files[file].content;
 
-                    const f = files[filename];
-                    // Match .ts files that are not generated (.g.ts)
-                    if (filename.match(/((?!\.g).{2}|^.{0,1})\.ts$/i)) {
-                        if (f.content.match(assetTsRegex)) return true;
-                    } else if (filename.endsWith(".py")) {
-                        if (f.content.match(assetPyRegex)) return true;
+                    if (file.endsWith(".py")) {
+                        if (pyRegex.test(content)) {
+                            return true;
+                        }
+                    }
+                    else {
+                        if (regex.test(content)) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -1477,9 +1493,10 @@ namespace pxt {
             return assets;
         }
 
-        protected cleanupTemporaryAssets() {
+        protected cleanupTemporaryAssets(protectedAssetId?: string) {
             const images = this.getAssetCollection(AssetType.Image);
-            const orphaned = images.getSnapshot(image => !image.meta.displayName && !(image.meta.blockIDs?.length));
+            const orphaned = images.getSnapshot(image =>
+                image.id !== protectedAssetId && !image.meta.displayName && !(image.meta.blockIDs?.length));
             for (const image of orphaned) {
                 images.removeByID(image.id);
             }
@@ -1589,6 +1606,28 @@ namespace pxt {
                 }
                 if (entry.tilemapTile) {
                     tags.push("tile");
+
+                    let category: string = undefined;
+                    if (entry.displayName && entry.displayName.indexOf("--") !== -1) {
+                        const rawCategory = entry.displayName.split("--")[1].trim();
+                        const categoryParts = rawCategory.split(/[\s\-]+/g).map((part, index) => {
+                            if (index === 0) {
+                                return part
+                            }
+                            else {
+                                return part.charAt(0).toUpperCase() + part.slice(1);
+                            }
+                        });
+                        category = categoryParts.join("");
+                    }
+
+                    if (!category && !/^transparency(?:4|8|16|32)$/.test(varName)) {
+                        category = namespaceName
+                    }
+
+                    if (category) {
+                        tags.push("category-" + category);
+                    }
                 }
             }
 
@@ -1820,9 +1859,9 @@ namespace pxt {
     }
 
     export function cloneAsset<U extends Asset>(asset: U, includeEditorData = false): U {
-        asset.meta = Object.assign({}, asset.meta);
-        if (asset.meta.temporaryInfo) {
-            asset.meta.temporaryInfo = Object.assign({}, asset.meta.temporaryInfo);
+        const meta = Object.assign({}, asset.meta);
+        if (meta.temporaryInfo) {
+            meta.temporaryInfo = Object.assign({}, meta.temporaryInfo);
         }
 
         switch (asset.type) {
@@ -1830,26 +1869,31 @@ namespace pxt {
             case AssetType.Image:
                 return {
                     ...asset,
+                    meta,
                     bitmap: cloneBitmap((asset as ProjectImage | Tile).bitmap)
                 };
             case AssetType.Animation:
                 return {
                     ...asset,
+                    meta,
                     frames: (asset as Animation).frames.map(frame => cloneBitmap(frame))
                 };
             case AssetType.Tilemap:
                 return {
                     ...asset,
+                    meta,
                     data: (asset as ProjectTilemap).data.cloneData(includeEditorData)
                 };
             case AssetType.Song:
                 return {
                     ...asset,
+                    meta,
                     song: pxt.assets.music.cloneSong(asset.song)
                 }
             case AssetType.Json:
                 return {
                     ...asset,
+                    meta,
                     data: U.clone((asset as JsonAsset).data),
                 }
         }
@@ -1890,7 +1934,12 @@ namespace pxt {
         }
     }
 
-    function addAssetToJRes(asset: Asset, allJRes: pxt.Map<Partial<JRes> | string>): void {
+    /**
+     * Adds an asset using its short name as the JRES key, except for tilemaps,
+     * which retain their full id. Callers supply the default namespace and
+     * handle short-name collisions when combining assets from different namespaces.
+     */
+    export function addAssetToJRes(asset: Asset, allJRes: pxt.Map<Partial<JRes> | string>): void {
         // Get the last part of the fully qualified name
         const id = asset.id.substr(asset.id.lastIndexOf(".") + 1);
         const tags = asset.meta.tags;
@@ -2301,11 +2350,11 @@ namespace pxt {
     }
 
     export function patchTemporaryAsset(oldValue: pxt.Asset, newValue: pxt.Asset, project: TilemapProject) {
-        if (!oldValue || assetEquals(oldValue, newValue)) return newValue;
+        if (!oldValue || assetEquals(oldValue, newValue) || newValue.id !== oldValue.id) return newValue;
 
         newValue = cloneAsset(newValue, true);
         const wasTemporary = oldValue.internalID === -1;
-        const isTemporary = newValue.internalID === -1;
+        const isTemporary = newValue.internalID === -1 && newValue.meta.displayName === undefined;
 
         // if we went from being temporary to no longer being temporary,
         // make sure we replace the junk id with a new value
